@@ -1,0 +1,136 @@
+# The MCP client against a server that answers from a script: both protocols, and what goes wrong.
+
+module test/mcp_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, McpError, McpServer, OpenAI, Tool, ToolCall, ToolError, ToolOutput}
+import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
+
+def json(status : Int32, body : String, headers : Hash(String, String) = {} of String => String) : Answer
+  headers["Content-Type"] = "application/json"
+  Answer.new(status, body, headers)
+end
+
+def result(id : Int32, body : String) : String
+  %({"jsonrpc":"2.0","id":#{id},"result":#{body}})
+end
+
+def connect(fake : Fake, prefix : String = "") : McpServer
+  server = McpServer.connect(fake.url + "/mcp", {"Authorization" => "Bearer t"}, prefix)
+  raise server.message if server.is_a?(McpError)
+  server
+end
+
+def use(server : McpServer, name : String, args : String) : String
+  tool = server.tools.find { |one| one.name == name }
+  raise "no tool #{name}" if tool.nil?
+  case answer = tool.run(JSON.parse(args))
+  in String     then answer
+  in ToolOutput then "#{answer.text} + #{answer.images.map { |image| image.type + ":" + image.data }.join(",")}"
+  in ToolError  then "error: " + answer.message
+  end
+end
+
+LOOK     = %({"name":"look","description":"Looks","inputSchema":{"type":"object","properties":{"at":{"type":"string"}}}})
+DISCOVER = json(200, result(1, %({"resultType":"complete","supportedVersions":["2026-07-28"],"instructions":"Look first."})))
+UNKNOWN  = json(200, %({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}))
+
+def tools(id : Int32, list : String, more : String = "") : Answer
+  json(200, result(id, %({"tools":[#{list}]#{more}})))
+end
+
+# The newer protocol: no session, everything in each request, the list in pages.
+odd = %({"name":"dosya.oku ş","inputSchema":{"type":"object"}})
+left_out = %({"name":"bare"},{"name":"look","inputSchema":{"type":"object"}},{"name":"region","inputSchema":{"type":"object","properties":{"r":{"type":"string","x-mcp-header":"Region"}}}},{"name":"#{"n" * 65}","inputSchema":{"type":"object"}})
+shot = %({"content":[{"type":"text","text":"here"},{"type":"image","data":"QUJD","mimeType":"image/png"},{"type":"image","data":"QUJD","mimeType":"image/tiff"},{"type":"resource_link","uri":"file:///x","name":"x"}],"isError":false})
+with_fake([
+  DISCOVER, tools(2, LOOK, %(,"nextCursor":"p2")), tools(3, odd + "," + left_out),
+  events([%({"jsonrpc":"2.0","method":"notifications/progress","params":{}}), result(99, "{}"), result(4, shot)]),
+  json(200, result(5, %({"content":[{"type":"text","text":"no such place"}],"isError":true}))),
+  json(200, result(6, %({"content":[],"structuredContent":{"n":1}}))),
+  json(200, result(7, %({"resultType":"input_required","inputRequests":{}}))),
+  json(200, %({"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"bad arguments"}})),
+]) do |fake|
+  server = connect(fake)
+  assert_eq server.instructions, "Look first.", "instructions"
+  assert_eq server.tools.map(&.name), ["look", "dosya_oku__"], "names a provider takes"
+  assert_eq server.skipped.size, 4, "left out: #{server.skipped}"
+  assert_eq fake.bodies[2]["params"]["cursor"].as_s, "p2", "the next page"
+
+  assert_eq use(server, "look", %({"at":"x"})), "here\n[image image/tiff]\n[resource_link file:///x] + image/png:QUJD", "a stream, the answer picked out by its id"
+  call = fake.requests[3]
+  assert_eq call.header("mcp-protocol-version"), "2026-07-28", "version"
+  assert_eq call.header("mcp-method"), "tools/call", "method"
+  assert_eq call.header("mcp-name"), "look", "name"
+  assert_eq call.header("authorization"), "Bearer t", "token"
+  assert call.header("mcp-session-id").nil?, "no session"
+  assert_eq fake.bodies[3]["params"]["arguments"].to_json, %({"at":"x"}), "arguments"
+  assert_eq fake.bodies[3]["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_s, "2026-07-28", "version in the body"
+
+  assert_eq use(server, "dosya_oku__", "{}"), "error: no such place", "the tool's own error"
+  assert_eq fake.bodies[4]["params"]["name"].as_s, "dosya.oku ş", "the server's own name goes back"
+  assert_eq fake.requests[4].header("mcp-name"), "=?base64?ZG9zeWEub2t1IMWf?=", "a name no header can hold"
+  assert_eq use(server, "look", "{}"), %({"n":1}), "structured content alone"
+  assert use(server, "look", "{}").includes?("input_required"), "a question nobody can answer"
+  assert_eq use(server, "look", "{}"), "error: bad arguments", "a protocol error"
+  assert_eq use(server, "look", "[]"), "error: the arguments must be a JSON object", "not sent at all"
+  assert_eq fake.bodies.size, 8, "requests"
+end
+
+# The older protocol: handshake, session, and a new session when the server forgot the first.
+def hello(id : Int32, session : String) : Answer
+  json(200, result(id, %({"protocolVersion":"2025-03-26","capabilities":{},"instructions":"Old."})), {"Mcp-Session-Id" => session})
+end
+
+with_fake([
+  UNKNOWN, hello(2, "s1"), Answer.new(202, ""), tools(3, LOOK),
+  json(404, ""), hello(5, "s2"), Answer.new(202, ""), json(200, result(6, %({"content":[{"type":"text","text":"ok"}]}))),
+  Answer.new(200, ""),
+]) do |fake|
+  server = connect(fake, "old_")
+  assert_eq server.instructions, "Old.", "instructions"
+  assert_eq server.tools.map(&.name), ["old_look"], "prefix"
+  assert_eq fake.bodies[1]["method"].as_s, "initialize", "handshake"
+  assert fake.requests[1].header("mcp-protocol-version").nil?, "no version before one is agreed"
+  assert_eq fake.bodies[2].to_json, %({"jsonrpc":"2.0","method":"notifications/initialized"}), "then the notice"
+  assert_eq fake.requests[3].header("mcp-session-id"), "s1", "session"
+  assert_eq fake.requests[3].header("mcp-protocol-version"), "2025-03-26", "the agreed version"
+  assert fake.bodies[3]["params"]["_meta"]?.nil?, "nothing of the newer protocol"
+  assert_eq use(server, "old_look", "{}"), "ok", "after a new session"
+  assert_eq fake.requests[7].header("mcp-session-id"), "s2", "the new one"
+  server.close
+  assert_eq fake.requests[8].method, "DELETE", "the session is ended"
+  assert_eq fake.requests[8].header("mcp-session-id"), "s2", "that one"
+end
+
+# What is not a server to talk to.
+def refusal(fake : Fake) : String
+  server = McpServer.connect(fake.url, {} of String => String)
+  server.is_a?(McpError) ? server.message : "connected"
+end
+
+with_fake([json(401, %({"error":{"message":"bad token"}}))]) do |fake|
+  assert_eq refusal(fake), "HTTP 401: bad token", "a wrong token"
+  assert_eq fake.bodies.size, 1, "is not taken for an old server"
+end
+with_fake([Answer.new(307, "", {"Location" => "http://127.0.0.1:1/"}), Answer.new(307, "", {"Location" => "http://127.0.0.1:1/"})]) do |fake|
+  assert_eq refusal(fake), "HTTP 307", "the token follows no redirect"
+end
+with_fake([Answer.new(200, "<html>", {"Content-Type" => "text/html"}), Answer.new(200, "<html>", {"Content-Type" => "text/html"})]) do |fake|
+  assert refusal(fake).includes?("not one to the request"), "a web page"
+end
+gone = McpServer.connect("http://127.0.0.1:1/mcp")
+assert gone.is_a?(McpError) && gone.status == -1, "nobody there"
+
+# A picture on its way to each provider.
+picture = Tool.new("shot", "", %({"type":"object","properties":{}}), ->(args : Any) : ToolOutput { ToolOutput.new("", [::Iygent::Image.new("image/png", "QUJD")]) })
+with_fake([asks("shot", ["{}", "{}"]), said("seen")]) do |fake|
+  assert_eq Agent.new(OpenAI.new("m", key: "k", base_url: fake.url), "", [picture]).run("go"), "seen", "answer"
+  sent = fake.bodies[1]["messages"]
+  assert_eq sent.size, 5, "user, assistant, two results, then the pictures"
+  assert_eq sent[4]["role"].as_s, "user", "in one message from the user"
+  assert_eq sent[4]["content"][3].to_json, %({"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}), "the second picture"
+end
+claude = Claude.new(key: "k").results([::Iygent::Models::ToolResult.new("a", "", false, [::Iygent::Image.new("image/png", "QUJD")])])
+assert_eq claude[0]["content"][0]["content"].to_json, %([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]), "no empty text beside it"
+puts "mcp ok"

@@ -45,10 +45,22 @@ pub class OpenAI < Model
 
   # A message per result, and no field for a failure: the text says so.
   def results(results : Array(ToolResult)) : Array(Any)
-    results.map do |result|
+    messages = results.map do |result|
       text = result.failed ? "Error: " + result.text : result.text
       Any.new({"role" => Any.new("tool"), "tool_call_id" => Any.new(result.id), "content" => Any.new(text)})
     end
+    # A tool's message holds text alone here, so its pictures follow in one from the user.
+    parts = [] of Any
+    results.each do |result|
+      next if result.images.empty?
+      parts << Any.new({"type" => Any.new("text"), "text" => Any.new("Pictures from tool call #{result.id}:")})
+      result.images.each do |image|
+        url = {"url" => Any.new("data:#{image.type};base64,#{image.data}")}
+        parts << Any.new({"type" => Any.new("image_url"), "image_url" => Any.new(url)})
+      end
+    end
+    messages << Any.new({"role" => Any.new("user"), "content" => Any.new(parts)}) unless parts.empty?
+    messages
   end
 
   def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)

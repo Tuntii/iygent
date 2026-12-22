@@ -12,7 +12,7 @@ module iygent/agents
 import std/json::{JSON, Any}
 import iygent/read::{text_at}
 import iygent/models::{Model, ModelError, Stop, ToolCall, ToolResult, Turn, Usage}
-import iygent/tools::{Tool, ToolError}
+import iygent/tools::{Tool, ToolError, ToolOutput}
 
 pub class Agent
   getter model : Model
@@ -95,16 +95,17 @@ pub class Agent
         id = calls[index].id
         value = task.value
         answers << case value
-        in String    then ToolResult.new(id, value, false)
-        in ToolError then ToolResult.new(id, value.message, true)
-        in Panicked  then ToolResult.new(id, "the tool crashed: #{value.text}", true)
+        in String     then ToolResult.new(id, value, false)
+        in ToolOutput then ToolResult.new(id, value.text, false, value.images)
+        in ToolError  then ToolResult.new(id, value.message, true)
+        in Panicked   then ToolResult.new(id, "the tool crashed: #{value.text}", true)
         end
       end
       answers
     end
   end
 
-  private def perform(call : ToolCall) : String | ToolError
+  private def perform(call : ToolCall) : String | ToolOutput | ToolError
     tool = @tools.find { |one| one.name == call.name }
     return ToolError.new("there is no tool named '#{call.name}'") if tool.nil?
     args = call.args

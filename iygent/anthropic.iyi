@@ -58,11 +58,22 @@ pub class Claude < Model
       Any.new({
         "type"        => Any.new("tool_result"),
         "tool_use_id" => Any.new(result.id),
-        "content"     => Any.new(result.text),
+        "content"     => content(result),
         "is_error"    => Any.new(result.failed),
       })
     end
     [Any.new({"role" => Any.new("user"), "content" => Any.new(blocks)})]
+  end
+
+  private def content(result : ToolResult) : Any
+    return Any.new(result.text) if result.images.empty?
+    parts = result.images.map do |image|
+      source = {"type" => Any.new("base64"), "media_type" => Any.new(image.type), "data" => Any.new(image.data)}
+      Any.new({"type" => Any.new("image"), "source" => Any.new(source)})
+    end
+    # An empty text block is refused.
+    parts = [Any.new({"type" => Any.new("text"), "text" => Any.new(result.text)})] + parts unless result.text.empty?
+    Any.new(parts)
   end
 
   def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
