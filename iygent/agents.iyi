@@ -1,0 +1,114 @@
+# An agent: a model, its instructions and its tools, and the conversation they have had.
+#
+#     agent = Agent.new(Claude.new, "You are brief.", [Weather.tool("weather", "Forecast for a city")])
+#     answer = agent.run("Will it rain in Ankara?") { |text| print text }
+#
+# `run` lets the model call tools until it is done and answers its last text. The conversation is
+# kept, so the next `run` goes on from there. Agents work together in two ways: side by side, each
+# in a task of `group`, or one as another's tool (`as_tool`).
+
+module iygent/agents
+
+import std/json::{JSON, Any}
+import iygent/read::{text_at}
+import iygent/models::{Model, ModelError, Stop, ToolCall, ToolResult, Turn, Usage}
+import iygent/tools::{Tool, ToolError}
+
+pub class Agent
+  getter model : Model
+  getter system : String
+  getter tools : Array(Tool)
+  # The conversation, in the provider's JSON. Add to its end only: Claude refuses an edited past.
+  getter messages : Array(Any) = [] of Any
+  getter usage : Usage = Usage.new
+  # Turns one `run` may take before it gives up.
+  property max_steps : Int32 = 50
+  # Asked before each tool call, one at a time; a text is the reason not to run it, and the model
+  # reads that. nil runs it.
+  property guard : Proc(ToolCall, String?)? = nil
+
+  def initialize(@model : Model, @system : String = "", @tools : Array(Tool) = [] of Tool)
+  end
+
+  def run(prompt : String) : String | ModelError
+    run(prompt) { |text| nil }
+  end
+
+  # The block gets the text as the model writes it.
+  def run(prompt : String, &block : String -> Nil) : String | ModelError
+    before = @messages.size
+    @messages << @model.user(prompt)
+    @max_steps.times do
+      turn = @model.turn(@system, @messages, @tools, block)
+      if turn.is_a?(ModelError)
+        # A refused prompt left in the conversation would be refused again with every later one.
+        @messages = @messages[0, before] if turn.kind == "refusal"
+        return turn
+      end
+      @usage.add(turn.usage)
+      @messages << turn.message
+      case turn.stop
+      in Stop::Done   then return turn.text
+      in Stop::Tools  then @model.results(call(turn.calls)).each { |message| @messages << message }
+      in Stop::Paused then nil
+      end
+    end
+    ModelError.new("max_steps", "no answer after #{@max_steps} turns")
+  end
+
+  # This agent as a tool of another: each call is a new conversation with the same model,
+  # instructions, tools and guard, so calls may run at the same time. Tokens count in `usage` here.
+  def as_tool(name : String, description : String) : Tool
+    schema = %({"type":"object","properties":{"task":{"type":"string","description":"What to do, with everything needed to do it: the agent sees nothing else."}},"required":["task"],"additionalProperties":false})
+    Tool.new(name, description, schema, ->(args : Any) : String | ToolError {
+      task = text_at(args, "task")
+      if task.nil?
+        ToolError.new("missing required field 'task'")
+      else
+        worker = Agent.new(@model, @system, @tools)
+        worker.max_steps = @max_steps
+        worker.guard = @guard
+        answer = worker.run(task)
+        @usage.add(worker.usage)
+        case answer
+        in String     then answer
+        in ModelError then ToolError.new("#{answer.kind}: #{answer.message}")
+        end
+      end
+    })
+  end
+
+  # Runs a turn's calls at the same time and answers them in the order they were asked for.
+  # Every call gets an answer, or the provider refuses the conversation from then on.
+  private def call(calls : Array(ToolCall)) : Array(ToolResult)
+    refusals = calls.map do |call|
+      guard = @guard
+      guard.nil? ? nil : guard.call(call)
+    end
+    group do |g|
+      tasks = calls.map_with_index do |call, index|
+        refusal = refusals[index]
+        g.spawn { refusal ? ToolError.new(refusal) : perform(call) }
+      end
+      answers = [] of ToolResult
+      tasks.each_with_index do |task, index|
+        id = calls[index].id
+        value = task.value
+        answers << case value
+        in String    then ToolResult.new(id, value, false)
+        in ToolError then ToolResult.new(id, value.message, true)
+        in Panicked  then ToolResult.new(id, "the tool crashed: #{value.text}", true)
+        end
+      end
+      answers
+    end
+  end
+
+  private def perform(call : ToolCall) : String | ToolError
+    tool = @tools.find { |one| one.name == call.name }
+    return ToolError.new("there is no tool named '#{call.name}'") if tool.nil?
+    args = call.args
+    return ToolError.new("the arguments are not valid JSON: #{call.text}") if args.nil?
+    tool.run(args)
+  end
+end

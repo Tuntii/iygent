@@ -1,0 +1,78 @@
+# Agents together, the guard, and the limit on turns.
+
+module test/agent_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, ModelError, OpenAI, Tool, ToolCall, ToolError}
+import iygent/testing::{Fake, asks, said, with_fake}
+
+def model(fake : Fake) : OpenAI
+  OpenAI.new("m", key: "k", base_url: fake.url)
+end
+
+def show(result : String | ModelError) : String
+  result.is_a?(ModelError) ? result.kind : result
+end
+
+def plain(name : String, run : Proc(Any, String | ToolError)) : Tool
+  Tool.new(name, "", %({"type":"object","properties":{}}), run)
+end
+
+# Calls of one turn run at the same time, and are answered in the order asked.
+running = 0
+most = 0
+slow = plain("slow", ->(args : Any) : String | ToolError {
+  running = running + 1
+  most = running if running > most
+  sleep(args["ms"].as_i)
+  running = running - 1
+  args["ms"].as_i.to_s
+})
+with_fake([asks("slow", [%({"ms":120}), %({"ms":10})]), said("done")]) do |fake|
+  assert_eq show(Agent.new(model(fake), "", [slow]).run("go")), "done", "answer"
+  assert_eq most, 2, "both ran at once"
+  assert_eq fake.bodies[1]["messages"][2]["content"].as_s, "120", "the first asked is the first answered"
+end
+
+# The guard's reason reaches the model, and the tool does not run.
+ran = [] of String
+touch = plain("touch", ->(args : Any) : String | ToolError { ran << args["path"].as_s; "ok" })
+with_fake([asks("touch", [%({"path":"a"}), %({"path":"b"})]), asks("nothing", ["{}"]), said("done")]) do |fake|
+  agent = Agent.new(model(fake), "", [touch])
+  agent.guard = ->(call : ToolCall) : String? { call.text.includes?("b") ? "the user said no" : nil }
+  assert_eq show(agent.run("go")), "done", "answer"
+  assert_eq ran, ["a"], "the refused call did not run"
+  assert_eq fake.bodies[1]["messages"][3]["content"].as_s, "Error: the user said no", "the reason"
+  assert_eq fake.bodies[2]["messages"][5]["content"].as_s, "Error: there is no tool named 'nothing'", "an unknown tool"
+end
+
+# An agent as a tool: a conversation of its own, under the same guard, its tokens on its own count.
+with_fake([asks("research", [%({"task":"Ankara"})]), asks("touch", [%({"path":"c"})]), said("found it"), said("all done")]) do |fake|
+  researcher = Agent.new(model(fake), "You research.", [touch])
+  researcher.guard = ->(call : ToolCall) : String? { "read only" }
+  lead = Agent.new(model(fake), "You lead.", [researcher.as_tool("research", "Looks things up")])
+  assert_eq show(lead.run("go")), "all done", "answer"
+  assert_eq fake.bodies[1]["messages"].to_json, %([{"role":"system","content":"You research."},{"role":"user","content":"Ankara"}]), "sees only its task"
+  assert_eq fake.bodies[2]["messages"][3]["content"].as_s, "Error: read only", "the guard holds inside"
+  assert_eq fake.bodies[3]["messages"][3]["content"].as_s, "found it", "its answer is the tool's"
+  assert_eq researcher.messages.size, 0, "the template keeps no conversation"
+  assert_eq researcher.usage.output, 1_i64, "its tokens"
+end
+
+# Side by side in a group.
+with_fake([said("one"), said("two")]) do |fake|
+  answers = group do |g|
+    a = g.spawn { show(Agent.new(model(fake)).run("a")) }
+    b = g.spawn { show(Agent.new(model(fake)).run("b")) }
+    [a.value.or_panic, b.value.or_panic]
+  end
+  assert_eq answers.sorted, ["one", "two"], "two agents at once"
+end
+
+# A model that never stops asking is stopped.
+with_fake([asks("touch", [%({"path":"x"})]), asks("touch", [%({"path":"x"})])]) do |fake|
+  agent = Agent.new(model(fake), "", [touch])
+  agent.max_steps = 2
+  assert_eq show(agent.run("go")), "max_steps", "limit"
+end
+puts "agent ok"

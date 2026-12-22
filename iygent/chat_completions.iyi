@@ -1,0 +1,159 @@
+# OpenAI's Chat Completions API, and everything that speaks it: OpenRouter, and local servers.
+#
+#     gpt    = OpenAI.new("MODEL")                              # OPENAI_API_KEY
+#     router = OpenAI.openrouter("VENDOR/MODEL")                # OPENROUTER_API_KEY
+#     local  = OpenAI.new("MODEL", key: "none", base_url: "http://localhost:11434/v1")
+
+module iygent/chat_completions
+
+import std/json::{JSON, Any}
+import iygent/read::{int_at, list_at, text_at, value_at}
+import iygent/tools::{Tool}
+import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, Usage}
+
+pub class OpenAI < Model
+  API        = "https://api.openai.com/v1"
+  OPENROUTER = "https://openrouter.ai/api/v1"
+
+  @key_name : String
+
+  def initialize(model : String, key : String? = nil, base_url : String? = nil, @key_name : String = "OPENAI_API_KEY",
+                 extra : String = "{}", headers : Hash(String, String) = {} of String => String)
+    super(model, base_url || Program.env("OPENAI_BASE_URL") || API, key || Program.env(@key_name), extra, headers)
+  end
+
+  def self.openrouter(model : String, key : String? = nil, extra : String = "{}",
+                      headers : Hash(String, String) = {} of String => String) : OpenAI
+    new(model, key, OPENROUTER, "OPENROUTER_API_KEY", extra, headers)
+  end
+
+  def path : String
+    "/chat/completions"
+  end
+
+  def key_name : String
+    @key_name
+  end
+
+  def auth(key : String) : Hash(String, String)
+    {"Authorization" => "Bearer " + key}
+  end
+
+  def user(text : String) : Any
+    Any.new({"role" => Any.new("user"), "content" => Any.new(text)})
+  end
+
+  # A message per result, and no field for a failure: the text says so.
+  def results(results : Array(ToolResult)) : Array(Any)
+    results.map do |result|
+      text = result.failed ? "Error: " + result.text : result.text
+      Any.new({"role" => Any.new("tool"), "tool_call_id" => Any.new(result.id), "content" => Any.new(text)})
+    end
+  end
+
+  def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
+    all = system.empty? ? messages : [Any.new({"role" => Any.new("system"), "content" => Any.new(system)})] + messages
+    fields = {
+      "model"          => Any.new(model),
+      "stream"         => Any.new(true),
+      "stream_options" => Any.new({"include_usage" => Any.new(true)}),
+      "messages"       => Any.new(all),
+    }
+    unless tools.empty?
+      fields["tools"] = Any.new(tools.map { |tool|
+        Any.new({"type" => Any.new("function"), "function" => Any.new({
+          "name" => Any.new(tool.name), "description" => Any.new(tool.description), "parameters" => tool.schema,
+        })})
+      })
+    end
+    fields
+  end
+
+  def reply : Reply
+    OpenAIReply.new
+  end
+end
+
+# A tool call as its pieces arrive.
+class OpenCall
+  property id : String = ""
+  property name : String = ""
+  property text : String::Builder = String::Builder.new
+
+  def initialize
+  end
+end
+
+# shortcut: OpenRouter's `reasoning_details` are not sent back, add them when a model needs them.
+class OpenAIReply < Reply
+  @text : String::Builder = String::Builder.new
+  @open : Array(OpenCall) = [] of OpenCall
+  @usage : Usage = Usage.new
+  @stop : String = ""
+
+  def initialize
+  end
+
+  def take(data : Any, on_text : Proc(String, Nil)) : ModelError?
+    if problem = Model.error(data["error"]?)
+      return problem
+    end
+    count(data["usage"]?)
+    choice = list_at(data, "choices")[0]?
+    return nil if choice.nil?
+    if problem = Model.error(choice["error"]?)
+      return problem
+    end
+    piece = text_at(choice, "delta", "content") || ""
+    unless piece.empty?
+      @text << piece
+      on_text.call(piece)
+    end
+    list_at(choice, "delta", "tool_calls").each { |call| grow(call) }
+    @stop = text_at(choice, "finish_reason") || @stop
+    nil
+  end
+
+  private def grow(piece : Any) : Nil
+    index = int_at(piece, "index") || 0_i64
+    # The index is the server's word: one far off the end is not a call to make room for.
+    return if index < 0 || index > @open.size
+    @open << OpenCall.new if index == @open.size
+    call = @open[index.to_i32]
+    call.id = text_at(piece, "id") || call.id
+    call.name = text_at(piece, "function", "name") || call.name
+    call.text << (text_at(piece, "function", "arguments") || "")
+  end
+
+  private def count(usage : Any?) : Nil
+    @usage.input = int_at(usage, "prompt_tokens") || @usage.input
+    @usage.output = int_at(usage, "completion_tokens") || @usage.output
+    @usage.cached = int_at(usage, "prompt_tokens_details", "cached_tokens") || @usage.cached
+  end
+
+  def finish : Turn | ModelError
+    stop = case @stop
+           when "stop"       then @open.empty? ? Stop::Done : Stop::Tools
+           when "tool_calls" then Stop::Tools
+           when "length"
+             return ModelError.new("max_tokens", "the reply was cut off at the token limit")
+           when "content_filter"
+             return ModelError.new("refusal", "the provider's filter stopped the reply")
+           when ""
+             return ModelError.new("network", "the stream broke off before the reply was complete")
+           else
+             return ModelError.new(@stop, "the reply ended with '#{@stop}'")
+           end
+    text = @text.to_s
+    fields = {"role" => Any.new("assistant"), "content" => text.empty? ? Any.new(nil) : Any.new(text)}
+    calls = @open.map { |call| ToolCall.new(call.id, call.name, call.text.to_s) }
+    unless calls.empty?
+      fields["tool_calls"] = Any.new(calls.map { |call|
+        Any.new({"id" => Any.new(call.id), "type" => Any.new("function"), "function" => Any.new({
+          "name" => Any.new(call.name), "arguments" => Any.new(call.text.empty? ? "{}" : call.text),
+        })})
+      })
+    end
+    Turn.new(Any.new(fields), text, calls, stop, @usage)
+  end
+end

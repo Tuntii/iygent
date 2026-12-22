@@ -1,0 +1,88 @@
+# iygent: talk to Claude, OpenAI and OpenRouter, give a model tools, and let agents work together,
+# without writing an HTTP request.
+#
+#     import github.com/tuntii/iygent::{Agent, Claude, Param, ToolError, tool}
+#
+#     struct Weather
+#       @[Param("City name, for example Ankara")]
+#       getter city : String
+#       getter days : Int32?
+#
+#       def call : String | ToolError
+#         "sunny in #{city}"
+#       end
+#
+#       derive tool
+#     end
+#
+#     agent = Agent.new(Claude.new, "You are brief.", [Weather.tool("weather", "Forecast for a city")])
+#     answer = agent.run("Will it rain in Ankara?") { |text| print text }
+#
+# The types live in the modules below, named in the plural or after the API, so that this module can
+# give each type its short name.
+
+module iygent
+
+pub import iygent/tools
+pub import iygent/models
+pub import iygent/anthropic
+pub import iygent/chat_completions
+pub import iygent/agents
+
+pub alias Agent = ::Iygent::Agents::Agent
+pub alias Claude = ::Iygent::Anthropic::Claude
+pub alias OpenAI = ::Iygent::ChatCompletions::OpenAI
+pub alias Model = ::Iygent::Models::Model
+pub alias ModelError = ::Iygent::Models::ModelError
+pub alias ToolCall = ::Iygent::Models::ToolCall
+pub alias Usage = ::Iygent::Models::Usage
+pub alias Tool = ::Iygent::Tools::Tool
+pub alias ToolError = ::Iygent::Tools::ToolError
+
+# Describes a tool's field to the model.
+pub annotation Param
+end
+
+# Turns a struct into a tool: its fields are the arguments, its `call` the work. The JSON Schema
+# comes from the fields; one that may be nil is optional. The model writes the arguments, so they
+# are never trusted: a missing or mistyped one is a `ToolError` that goes back to the model, not a
+# panic. Field types: String, Bool, Int32, Int64, Float64, Array(String), each also with `?`;
+# another type is a compile error that names the field.
+pub macro tool(declaration)
+  def initialize(args : ::Iygent::Tools::ArgReader)
+    {% for field in declaration[:fields] %}
+      {% name = field[:name][1..] %}
+      {% optional = field[:type].nilable? %}
+      {% type = field[:type].stringify.gsub(/[\s?|()]|::|Nil/, "") %}
+      {% reads = {"String" => ["string", "\"\""], "Bool" => ["bool", "false"], "Int32" => ["int32", "0"], "Int64" => ["int64", "0_i64"], "Float64" => ["float64", "0.0"], "ArrayString" => ["strings", "[] of String"]} %}
+      {% unless reads[type] %}
+        {% raise "derive tool: field '#{name.id}' is #{field[:type]}; a tool takes String, Bool, Int32, Int64, Float64 or Array(String)" %}
+      {% end %}
+      {{ field[:name].id }} = args.{{ reads[type][0].id }}({{ name }}, {{ optional }}){% unless optional %} || {{ reads[type][1].id }}{% end %}
+    {% end %}
+  end
+
+  # The JSON Schema of the arguments.
+  def self.tool_schema : String
+    schema = ::Iygent::Tools::Schema.new
+    {% for field in declaration[:fields] %}
+      {% name = field[:name][1..] %}
+      {% type = field[:type].stringify.gsub(/[\s?|()]|::|Nil/, "") %}
+      {% types = {"String" => "string", "Bool" => "boolean", "Float64" => "number", "ArrayString" => "strings"} %}
+      \{% if param = @type.instance.instance_vars.find { |ivar| ivar.name.stringify == {{ name }} }.annotation(::Iygent::Param) %}
+        schema.field({{ name }}, {{ types[type] || "integer" }}, {{ field[:type].nilable? }}, \{{ param[0] }})
+      \{% else %}
+        schema.field({{ name }}, {{ types[type] || "integer" }}, {{ field[:type].nilable? }})
+      \{% end %}
+    {% end %}
+    schema.to_s
+  end
+
+  def self.tool(name : String, description : String) : ::Iygent::Tools::Tool
+    ::Iygent::Tools::Tool.derived(name, description, tool_schema, ->(args : ::Iygent::Tools::ArgReader) : String | ::Iygent::Tools::ToolError {
+      value = new(args)
+      problem = args.error
+      problem ? ::Iygent::Tools::ToolError.new(problem) : value.call
+    })
+  end
+end

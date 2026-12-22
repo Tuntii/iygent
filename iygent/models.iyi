@@ -1,0 +1,214 @@
+# What every provider has in common: one turn of a conversation, asked for and streamed back.
+#
+# A conversation is an array of messages in the provider's own JSON. A reply goes back into it
+# exactly as it came: Claude's thinking blocks are refused when they were edited, and a field this
+# library does not know yet survives.
+
+module iygent/models
+
+import std/json::{JSON, Any}
+import std/http::{HTTP, HTTPError, Response}
+import std/socket::{SocketError}
+import std/sse::{EventParser}
+import iygent/read::{int_at, text_at, value_at}
+import iygent/tools::{Tool}
+
+# A tool the model asked for. *args* is nil when what it wrote is not JSON; *text* is what it wrote.
+pub struct ToolCall
+  getter id : String
+  getter name : String
+  getter text : String
+  getter args : Any?
+
+  def initialize(@id : String, @name : String, @text : String)
+    @args = JSON.parse?(text.empty? ? "{}" : text)
+  end
+end
+
+pub struct ToolResult
+  getter id : String
+  getter text : String
+  getter failed : Bool
+
+  def initialize(@id : String, @text : String, @failed : Bool)
+  end
+end
+
+# Tokens, added up over every turn. *input* counts all input, cached or not.
+pub class Usage
+  property input : Int64 = 0_i64
+  property cached : Int64 = 0_i64
+  property output : Int64 = 0_i64
+
+  def add(other : Usage) : Nil
+    @input = @input + other.input
+    @cached = @cached + other.cached
+    @output = @output + other.output
+  end
+end
+
+# Why a turn ended.
+pub enum Stop
+  # The model is finished.
+  Done
+  # It wants its tool calls run.
+  Tools
+  # The provider paused a long turn; send the conversation again as it is.
+  Paused
+end
+
+pub struct Turn
+  getter message : Any
+  getter text : String
+  getter calls : Array(ToolCall)
+  getter stop : Stop
+  getter usage : Usage
+
+  def initialize(@message : Any, @text : String, @calls : Array(ToolCall), @stop : Stop, @usage : Usage)
+  end
+end
+
+# A turn that gave no usable reply. *kind* is the provider's own word (`rate_limit_error`,
+# `insufficient_quota`) or one of ours: `no_key`, `network`, `cancelled`, `bad_response`,
+# `max_tokens`, `refusal`, `max_steps`. *status* is the HTTP status, 0 when there was none.
+pub struct ModelError
+  getter kind : String
+  getter message : String
+  getter status : Int32
+  # Milliseconds the provider asked to wait before the next try.
+  getter retry_after : Int32?
+
+  def initialize(@kind : String, @message : String, @status : Int32 = 0, @retry_after : Int32? = nil)
+  end
+
+  # Whether the same request may work a moment later.
+  def temporary? : Bool
+    status == 408 || status == 409 || status == 429 || status >= 500 || kind == "network" || kind == "overloaded_error"
+  end
+end
+
+# Builds a reply out of a stream's events. A provider has one of its own.
+pub abstract class Reply
+  # One event's data. Answers an error to give up.
+  abstract def take(data : Any, on_text : Proc(String, Nil)) : ModelError?
+  # The reply once the stream has ended.
+  abstract def finish : Turn | ModelError
+end
+
+pub abstract class Model
+  # A provider that says nothing for this long is taken for gone.
+  IDLE_MS  = 600_000
+  MAX_WAIT =  60_000
+
+  getter model : String
+  getter base_url : String
+  # Tries after the first, for errors that pass.
+  property retries : Int32 = 2
+  # The first wait between tries, in milliseconds; it doubles.
+  property backoff : Int32 = 1000
+  @key : String?
+  getter extra : Hash(String, Any)
+  getter headers : Hash(String, String)
+
+  # *extra* is a JSON object laid over every request body, so a field the provider added yesterday
+  # works today. *headers* is the same for headers.
+  def initialize(@model : String, @base_url : String, @key : String?, extra : String, @headers : Hash(String, String))
+    @extra = JSON.parse(extra).as_h
+  end
+
+  # A message from the user, in this provider's JSON.
+  abstract def user(text : String) : Any
+  # What the tools answered: one message or several, by provider.
+  abstract def results(results : Array(ToolResult)) : Array(Any)
+
+  abstract def path : String
+  # The variable the key is read from, for the error that says it is missing.
+  abstract def key_name : String
+  abstract def auth(key : String) : Hash(String, String)
+  abstract def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
+  abstract def reply : Reply
+
+  # Sends the conversation and answers the model's next turn; *on_text* gets the text as it arrives.
+  # Temporary failures are tried again, but not once text was handed out: it would come twice.
+  def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil)) : Turn | ModelError
+    key = @key
+    return ModelError.new("no_key", "no API key: set #{key_name}") if key.nil? || key.empty?
+    headers = {"Content-Type" => "application/json", "Accept" => "text/event-stream"}
+    auth(key).each { |name, value| headers[name] = value }
+    @headers.each { |name, value| headers[name] = value }
+    fields = body(system, messages, tools)
+    @extra.each { |name, value| fields[name] = value }
+    text = Any.new(fields).to_json
+
+    spoke = false
+    heard = ->(piece : String) : Nil {
+      spoke = true
+      on_text.call(piece)
+    }
+    tries = 0
+    while true
+      result = ask(headers, text, heard)
+      return result unless result.is_a?(ModelError)
+      return result if spoke || tries >= @retries || !result.temporary?
+      wait = result.retry_after || @backoff * (1 << tries)
+      return result if wait > MAX_WAIT
+      return ModelError.new("cancelled", "cancelled") if sleep(wait).is_a?(Cancelled)
+      tries = tries + 1
+    end
+  end
+
+  # One request. No redirects: std/http would carry a key in `x-api-key` on to the next host.
+  private def ask(headers : Hash(String, String), body : String, on_text : Proc(String, Nil)) : Turn | ModelError
+    result = HTTP.open("POST", @base_url + path, headers, body, redirects: 0, timeout_ms: IDLE_MS) do |response|
+      response.status == 200 ? stream(response, on_text) : refused(response)
+    end
+    case result
+    in Turn, ModelError then result
+    in Cancelled        then ModelError.new("cancelled", "cancelled")
+    in SocketError      then ModelError.new("network", result.message)
+    in HTTPError        then ModelError.new("network", result.message)
+    end
+  end
+
+  private def stream(response : Response, on_text : Proc(String, Nil)) : Turn | ModelError
+    parser = EventParser.new
+    reply = reply()
+    problem : ModelError? = nil
+    while true
+      piece = response.body_io.read
+      return ModelError.new("cancelled", "cancelled") if piece.is_a?(Cancelled)
+      return ModelError.new("network", piece.message) if piece.is_a?(SocketError) || piece.is_a?(HTTPError)
+      break if piece.empty?
+      parser.feed(piece) do |event|
+        if problem.nil? && event.data != "[DONE]"
+          data = JSON.parse?(event.data)
+          problem = data ? reply.take(data, on_text) : ModelError.new("bad_response", "the stream carried something that is not JSON")
+        end
+      end
+      if found = problem
+        return found
+      end
+    end
+    reply.finish
+  end
+
+  private def refused(response : Response) : ModelError
+    text = response.body
+    wait : Int32? = nil
+    if seconds = (response.header("retry-after") || "").to_i?
+      wait = seconds.clamp(0, 3600) * 1000
+    end
+    data = JSON.parse?(text)
+    Model.error(value_at(data, "error"), response.status, wait) || ModelError.new("http_#{response.status}", text.empty? ? "HTTP #{response.status}" : text, response.status, wait)
+  end
+
+  # The `error` object both API families use; nil when *error* is not one.
+  def self.error(error : Any?, status : Int32 = 0, wait : Int32? = nil) : ModelError?
+    return nil if error.nil?
+    return nil if error.as_h?.nil?
+    # OpenRouter puts the HTTP status of an error met mid-stream in `code`.
+    code = status == 0 ? (int_at(error, "code") || 0_i64).clamp(0_i64, 599_i64).to_i32 : status
+    kind = text_at(error, "type") || text_at(error, "code") || (code > 0 ? "http_#{code}" : "error")
+    ModelError.new(kind, text_at(error, "message") || "no message", code, wait)
+  end
+end

@@ -1,0 +1,47 @@
+# derive tool: the schema a struct gives, and what happens to arguments a model got wrong.
+
+module test/tool_test
+
+import std/json::{JSON, Any}
+import iygent::{Tool, ToolError, Param, tool}
+
+struct Search
+  @[Param("What to look for")]
+  getter query : String
+  getter limit : Int32?
+  getter ratio : Float64
+  getter exact : Bool
+  getter tags : Array(String)
+
+  def call : String | ToolError
+    return ToolError.new("nothing to look for") if query.empty?
+    "#{query} #{limit || -1} #{ratio} #{exact} #{tags.join("+")}"
+  end
+
+  derive tool
+end
+
+def answer(args : String) : String
+  result = Search.tool("search", "Looks things up").run(JSON.parse(args))
+  case result
+  in String    then "ok: " + result
+  in ToolError then "error: " + result.message
+  end
+end
+
+tool = Search.tool("search", "Looks things up")
+assert_eq tool.schema["properties"]["query"].to_json, %({"type":"string","description":"What to look for"}), "field description"
+assert_eq tool.schema["properties"]["tags"].to_json, %({"type":"array","items":{"type":"string"}}), "array"
+assert_eq tool.schema["required"].to_json, %(["query","ratio","exact","tags"]), "a nilable field is optional"
+
+good = %("ratio":1,"exact":true,"tags":["a","b"])
+assert_eq answer(%({"query":"x",#{good}})), "ok: x -1 1.0 true a+b", "an integer is a number"
+assert_eq answer(%({"query":"x","limit":null,#{good}})), "ok: x -1 1.0 true a+b", "null is absent"
+assert_eq answer(%({"query":"x","limit":3,#{good}})), "ok: x 3 1.0 true a+b", "optional given"
+assert_eq answer(%({#{good}})), "error: missing required field 'query'", "missing"
+assert_eq answer(%({"query":5,#{good}})), "error: field 'query' must be a string, not integer", "wrong type"
+assert_eq answer(%({"query":"x","limit":99999999999,#{good}})), "error: field 'limit' must be a 32-bit integer, not integer", "too large"
+assert_eq answer(%({"query":"x","ratio":1.5,"exact":true,"tags":["a",2]})), "error: field 'tags' must be an array of strings, not integer", "array item"
+assert_eq answer("[1]"), "error: the arguments must be a JSON object, not array", "not an object"
+assert_eq answer(%({"query":"",#{good}})), "error: nothing to look for", "the tool's own error"
+puts "tool ok"

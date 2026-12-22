@@ -1,0 +1,85 @@
+# Chat Completions, as OpenAI and OpenRouter stream it.
+
+module test/openai_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, ModelError, OpenAI, ToolError, tool}
+import iygent/testing::{Answer, Fake, events, with_fake}
+
+struct Weather
+  getter city : String
+
+  def call : String | ToolError
+    city == "Mars" ? ToolError.new("no forecast there") : "sunny in #{city}"
+  end
+
+  derive tool
+end
+
+def delta(fields : String, finish : String = "null") : String
+  %({"choices":[{"index":0,"delta":#{fields},"finish_reason":#{finish}}]})
+end
+
+def piece(index : Int32, fields : String) : String
+  delta(%({"tool_calls":[{"index":#{index},#{fields}}]}))
+end
+
+def kind(result : String | ModelError) : String
+  result.is_a?(ModelError) ? result.kind : "answered: " + result
+end
+
+usage = %({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":8}}})
+calls = events([
+  delta(%({"role":"assistant","content":null})),
+  piece(0, %("id":"a","type":"function","function":{"name":"weather","arguments":""})),
+  piece(0, %("function":{"arguments":"{\\"city\\":"})),
+  piece(1, %("id":"b","type":"function","function":{"name":"weather","arguments":"{\\"city\\":\\"Mars\\"}"})),
+  piece(0, %("function":{"arguments":"\\"Izmir\\"}"})),
+  delta("{}", %("tool_calls")), usage, "[DONE]",
+])
+said = events([delta(%({"content":"It is "})), delta(%({"content":"sunny."})), delta("{}", %("stop")), usage, "[DONE]"])
+
+with_fake([calls, said]) do |fake|
+  agent = Agent.new(OpenAI.new("m", key: "secret", base_url: fake.url), "Be brief.", [Weather.tool("weather", "Forecast")])
+  heard = [] of String
+  assert_eq kind(agent.run("Weather?") { |text| heard << text; nil }), "answered: It is sunny.", "the last text"
+  assert_eq heard, ["It is ", "sunny."], "text as it came"
+  assert_eq agent.usage.input, 40_i64, "input"
+  assert_eq agent.usage.cached, 16_i64, "cached"
+  assert_eq agent.usage.output, 6_i64, "output"
+
+  assert_eq fake.requests[0].path, "/chat/completions", "path"
+  assert_eq fake.requests[0].header("authorization"), "Bearer secret", "key"
+  assert_eq fake.bodies[0]["messages"][0].to_json, %({"role":"system","content":"Be brief."}), "system comes first"
+  assert_eq fake.bodies[0]["tools"][0]["function"]["parameters"]["required"].to_json, %(["city"]), "schema"
+
+  sent = fake.bodies[1]["messages"]
+  assert_eq sent.size, 5, "system, user, assistant and a message per result"
+  assert_eq sent[2]["tool_calls"][0]["function"]["arguments"].as_s, %({"city":"Izmir"}), "pieces of two calls kept apart"
+  assert_eq sent[3].to_json, %({"role":"tool","tool_call_id":"a","content":"sunny in Izmir"}), "good call"
+  assert_eq sent[4].to_json, %({"role":"tool","tool_call_id":"b","content":"Error: no forecast there"}), "failed call"
+end
+
+# OpenRouter: comments between events, and an error in the middle of a 200.
+comment = Answer.new(200, ": OPENROUTER PROCESSING\n\ndata: #{delta(%({"content":"ok"}), %("stop"))}\n\ndata: [DONE]\n\n")
+broken = events([%({"error":{"code":502,"message":"provider gone"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]})])
+with_fake([broken, comment]) do |fake|
+  model = OpenAI.new("m", key: "k", base_url: fake.url)
+  model.backoff = 1
+  assert_eq kind(Agent.new(model).run("hi")), "answered: ok", "a 502 in the stream is tried again"
+end
+with_fake([events([delta(%({"content":"ha"}), %("length"))]), events([delta(%({"content":"ha"}))])]) do |fake|
+  agent = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url))
+  assert_eq kind(agent.run("hi")), "max_tokens", "cut off"
+  assert_eq kind(agent.run("hi")), "network", "a stream with no end"
+end
+
+# OpenRouter names no kind of error, only a status.
+with_fake([Answer.new(401, %({"error":{"message":"User not found.","code":401}}))]) do |fake|
+  assert_eq kind(Agent.new(OpenAI.new("m", key: "k", base_url: fake.url)).run("hi")), "http_401", "a kind to go by"
+end
+
+router = OpenAI.openrouter("vendor/model", key: "k")
+assert_eq router.base_url + router.path, "https://openrouter.ai/api/v1/chat/completions", "openrouter's address"
+assert_eq router.key_name, "OPENROUTER_API_KEY", "openrouter's key"
+puts "openai ok"

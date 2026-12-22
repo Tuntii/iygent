@@ -1,0 +1,34 @@
+# Reads fields out of a provider's JSON, where any of them may be absent or of another kind:
+# `text_at(data, "delta", "text")` is the string there, or nil.
+
+module iygent/read
+
+import std/json::{Any}
+import std/tuple
+
+pub def value_at(value : Any?, *keys : String) : Any?
+  found = value
+  keys.each do |key|
+    return nil if found.nil?
+    fields = found.as_h?
+    return nil if fields.nil?
+    found = fields[key]?
+  end
+  found
+end
+
+pub def text_at(value : Any?, *keys : String) : String?
+  found = value_at(value, *keys)
+  found.nil? ? nil : found.as_s?
+end
+
+pub def int_at(value : Any?, *keys : String) : Int64?
+  found = value_at(value, *keys)
+  found.nil? ? nil : found.as_i64?
+end
+
+pub def list_at(value : Any?, *keys : String) : Array(Any)
+  found = value_at(value, *keys)
+  list = found.nil? ? nil : found.as_a?
+  list || [] of Any
+end

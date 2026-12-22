@@ -1,0 +1,141 @@
+# Claude: what is sent, how a stream is put back together, and every way a turn can fail.
+
+module test/claude_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, ModelError, ToolError, tool}
+import iygent/testing::{Answer, Fake, events, with_fake}
+
+struct Weather
+  getter city : String
+
+  def call : String | ToolError
+    raise "no such place" if city == "Atlantis"
+    "sunny in #{city}"
+  end
+
+  derive tool
+end
+
+def start : String
+  %({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":1}}})
+end
+
+def ending(reason : String) : Array(String)
+  [%({"type":"message_delta","delta":{"stop_reason":"#{reason}"},"usage":{"output_tokens":7}}), %({"type":"message_stop"})]
+end
+
+def text(index : Int32, pieces : Array(String)) : Array(String)
+  [%({"type":"content_block_start","index":#{index},"content_block":{"type":"text","text":""}})] +
+    pieces.map { |piece| %({"type":"content_block_delta","index":#{index},"delta":{"type":"text_delta","text":#{JSON.to_json(piece)}}}) } +
+    [%({"type":"content_block_stop","index":#{index}})]
+end
+
+def call(index : Int32, id : String, pieces : Array(String)) : Array(String)
+  [%({"type":"content_block_start","index":#{index},"content_block":{"type":"tool_use","id":"#{id}","name":"weather","input":{}}})] +
+    pieces.map { |piece| %({"type":"content_block_delta","index":#{index},"delta":{"type":"input_json_delta","partial_json":#{JSON.to_json(piece)}}}) } +
+    [%({"type":"content_block_stop","index":#{index}})]
+end
+
+def said(words : String) : Answer
+  events([start] + text(0, [words]) + ending("end_turn"))
+end
+
+def claude(fake : Fake) : Claude
+  model = Claude.new(key: "secret", base_url: fake.url, extra: %({"output_config":{"effort":"low"},"max_tokens":5}), headers: {"anthropic-beta" => "x"})
+  model.backoff = 1
+  model
+end
+
+def kind(result : String | ModelError) : String
+  result.is_a?(ModelError) ? result.kind : "answered: " + result
+end
+
+# A turn with thinking, text and three calls: one good, one that crashes, one that is not JSON.
+thinking = [
+  %({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+  %({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+  %({"type":"content_block_stop","index":0}),
+]
+first = events([start, %({"type":"ping"}), %({"type":"from_the_future"})] + thinking + text(1, ["Let me ", "look."]) +
+               call(2, "a", ["", %({"city":), %("Ankara"})]) + call(3, "b", [%({"city":"Atlantis"})]) + call(4, "c", [%({"city":)]) + ending("tool_use"))
+with_fake([first, said("It is sunny.")]) do |fake|
+  agent = Agent.new(claude(fake), "Be brief.", [Weather.tool("weather", "Forecast")])
+  heard = [] of String
+  assert_eq kind(agent.run("Weather?") { |piece| heard << piece; nil }), "answered: It is sunny.", "the last text"
+  assert_eq heard, ["Let me ", "look.", "It is sunny."], "text as it came"
+  assert_eq agent.usage.input, 200_i64, "input counts the cached"
+  assert_eq agent.usage.cached, 180_i64, "cached"
+  assert_eq agent.usage.output, 14_i64, "output is the last total, not a sum"
+
+  request = fake.requests[0]
+  assert_eq request.path, "/v1/messages", "path"
+  assert_eq request.header("x-api-key"), "secret", "key"
+  assert_eq request.header("anthropic-version"), "2026-10-21", "version"
+  assert_eq request.header("anthropic-beta"), "x", "the caller's header"
+  body = fake.bodies[0]
+  assert_eq body["system"].as_s, "Be brief.", "system"
+  assert_eq body["output_config"].to_json, %({"effort":"low"}), "a field the library does not know"
+  assert_eq body["max_tokens"].as_i, 5, "extra wins"
+  assert_eq body["tools"][0]["input_schema"]["required"].to_json, %(["city"]), "schema"
+
+  sent = fake.bodies[1]["messages"]
+  assert_eq sent[1]["content"][0].to_json, %({"type":"thinking","thinking":"","signature":"sig"}), "thinking goes back as it came"
+  assert_eq sent[1]["content"][2]["input"].to_json, %({"city":"Ankara"}), "input put together"
+  results = sent[2]["content"]
+  assert_eq results.size, 3, "every call is answered, in one message"
+  assert_eq results[0].to_json, %({"type":"tool_result","tool_use_id":"a","content":"sunny in Ankara","is_error":false}), "good call"
+  assert results[1]["is_error"].as_bool && results[1]["content"].as_s.includes?("no such place"), "a crash is an answer"
+  assert results[2]["is_error"].as_bool && results[2]["content"].as_s.includes?("not valid JSON"), "broken JSON is an answer"
+end
+
+# Failures that pass are tried again, others are not.
+overloaded = Answer.new(529, %({"type":"error","error":{"type":"overloaded_error","message":"busy"}}))
+with_fake([overloaded, Answer.new(429, "", {"retry-after" => "0"}), said("ok")]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "answered: ok", "third try"
+end
+with_fake([overloaded, overloaded, overloaded, said("too late")]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "overloaded_error", "gives up after two more"
+  assert_eq fake.bodies.size, 3, "tries"
+end
+with_fake([Answer.new(401, %({"type":"error","error":{"type":"authentication_error","message":"bad key"}}))]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "authentication_error", "not tried again"
+  assert_eq fake.bodies.size, 1, "one try"
+end
+with_fake([Answer.new(429, "", {"retry-after" => "600"})]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "http_429", "a long wait is the caller's to decide"
+end
+with_fake([Answer.new(307, "", {"Location" => "http://127.0.0.1:1/elsewhere"})]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "http_307", "the key follows no redirect"
+end
+
+# Once text was handed out, a broken stream is an error: a second try would say it twice.
+with_fake([events([start] + text(0, ["half"])), said("again")]) do |fake|
+  heard = [] of String
+  assert_eq kind(Agent.new(claude(fake)).run("hi") { |piece| heard << piece; nil }), "network", "cut off"
+  assert_eq heard, ["half"], "said once"
+end
+with_fake([events([start, %({"type":"error","error":{"type":"overloaded_error","message":"busy"}})]), said("ok")]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "answered: ok", "an error event before any text"
+end
+
+# Endings that are not an answer. A cut-off call must not run, and a refused prompt must not stay.
+with_fake([events([start] + call(0, "a", [%({"city":"Ankara"})]) + ending("max_tokens"))]) do |fake|
+  agent = Agent.new(claude(fake), "", [Weather.tool("weather", "Forecast")])
+  assert_eq kind(agent.run("hi")), "max_tokens", "cut off"
+  assert_eq agent.messages.size, 1, "the cut-off reply is not kept"
+end
+with_fake([said("one"), events([start] + ending("refusal")), said("two")]) do |fake|
+  agent = Agent.new(claude(fake))
+  agent.run("first")
+  assert_eq kind(agent.run("bad")), "refusal", "refused"
+  assert_eq kind(agent.run("second")), "answered: two", "goes on"
+  assert_eq fake.bodies[2]["messages"].size, 3, "without the refused prompt"
+end
+with_fake([events([start] + text(0, ["a"]) + ending("pause_turn")), said("b")]) do |fake|
+  assert_eq kind(Agent.new(claude(fake)).run("hi")), "answered: b", "a paused turn goes on"
+end
+
+# Without a key nothing is sent.
+assert_eq kind(Agent.new(Claude.new(key: "", base_url: "http://127.0.0.1:1")).run("hi")), "no_key", "no key" if Program.env("ANTHROPIC_API_KEY").nil? && Program.env("ANTHROPIC_AUTH_TOKEN").nil?
+puts "claude ok"

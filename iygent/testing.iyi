@@ -1,0 +1,83 @@
+# A provider that answers from a script and keeps what it was sent, so a program built on iygent can
+# be tested without a key:
+#
+#     with_fake([asks("weather", [%({"city":"Ankara"})]), said("Sunny.")]) do |fake|
+#       agent = Agent.new(OpenAI.new("any", key: "any", base_url: fake.url), "", tools)
+#       assert_eq agent.run("Weather?"), "Sunny."
+#       fake.bodies[1]["messages"]   # what the second request carried
+#     end
+#
+# `said` and `asks` speak OpenAI's stream; `events` takes any provider's.
+
+module iygent/testing
+
+import std/json::{JSON, Any}
+import std/http::{Server, Request, Response}
+import std/socket::{IyiSocket}
+
+pub struct Answer
+  getter status : Int32
+  getter body : String
+  getter headers : Hash(String, String)
+
+  def initialize(@status : Int32, @body : String, @headers : Hash(String, String) = {} of String => String)
+  end
+end
+
+pub class Fake
+  getter url : String
+  getter bodies : Array(Any) = [] of Any
+  getter requests : Array(Request) = [] of Request
+  @listener : IyiSocket
+  @script : Array(Answer)
+
+  def initialize(@script : Array(Answer))
+    @listener = IyiSocket.listen("127.0.0.1", 0)
+    @url = "http://127.0.0.1:#{@listener.local_port}"
+  end
+
+  # Serves until `close`. A request past the script's end gets a 500.
+  def serve : Nil
+    Server.serve(@listener, workers: 1) do |request|
+      @requests << request
+      @bodies << JSON.parse(request.body)
+      if answer = @script[@bodies.size - 1]?
+        Response.new(answer.status, answer.body, answer.headers)
+      else
+        Response.new(500, %({"error":{"type":"script_over","message":"no answer left"}}))
+      end
+    end
+  end
+
+  def close : Nil
+    @listener.close
+  end
+end
+
+# A stream of events, each a JSON text.
+pub def events(list : Array(String)) : Answer
+  Answer.new(200, list.map { |data| "data: #{data}\n\n" }.join, {"Content-Type" => "text/event-stream"})
+end
+
+# A last reply: the model says *text* and is done. One token in, one out.
+pub def said(text : String) : Answer
+  events([%({"choices":[{"delta":{"content":#{JSON.to_json(text)}},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})])
+end
+
+# A turn that calls the tool *name* once for each of *args*, each a JSON text.
+pub def asks(name : String, args : Array(String)) : Answer
+  calls = args.map_with_index do |text, index|
+    %({"index":#{index},"id":"#{index}","function":{"name":#{JSON.to_json(name)},"arguments":#{JSON.to_json(text)}}})
+  end
+  events([%({"choices":[{"delta":{"tool_calls":[#{calls.join(",")}]},"finish_reason":"tool_calls"}]})])
+end
+
+# Runs the block against a provider that gives *script*'s answers in turn.
+pub def with_fake(script : Array(Answer), &block : Fake -> Nil) : Nil
+  fake = Fake.new(script)
+  group do |g|
+    g.spawn { fake.serve }
+    block.call(fake)
+    fake.close
+  end
+end
