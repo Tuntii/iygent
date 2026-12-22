@@ -40,7 +40,7 @@ pub class Fake
   def serve : Nil
     Server.serve(@listener, workers: 1) do |request|
       @requests << request
-      @bodies << JSON.parse(request.body)
+      @bodies << (JSON.parse?(request.body) || Any.new(nil))
       if answer = @script[@bodies.size - 1]?
         Response.new(answer.status, answer.body, answer.headers)
       else

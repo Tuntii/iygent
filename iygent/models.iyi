@@ -11,7 +11,7 @@ import std/http::{HTTP, HTTPError, Response}
 import std/socket::{SocketError}
 import std/sse::{EventParser}
 import iygent/read::{int_at, text_at, value_at}
-import iygent/tools::{Tool}
+import iygent/tools::{Image, Tool}
 
 # A tool the model asked for. *args* is nil when what it wrote is not JSON; *text* is what it wrote.
 pub struct ToolCall
@@ -29,8 +29,9 @@ pub struct ToolResult
   getter id : String
   getter text : String
   getter failed : Bool
+  getter images : Array(Image)
 
-  def initialize(@id : String, @text : String, @failed : Bool)
+  def initialize(@id : String, @text : String, @failed : Bool, @images : Array(Image) = [] of Image)
   end
 end
 

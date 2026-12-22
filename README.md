@@ -5,6 +5,10 @@ and prompts; iygent does the requests, the streaming, the retries and the tool l
 
 The name is iyi + agent.
 
+```
+iyi get github.com/tuntii/iygent
+```
+
 ```iyi
 module weather
 
@@ -50,6 +54,18 @@ A field iygent does not know needs no new release: `extra` is JSON laid over the
 ```iyi
 Claude.new(extra: %({"output_config":{"effort":"high"}}))
 ```
+
+## Tools from an MCP server
+
+```iyi
+server = McpServer.connect("http://localhost:3101/mcp", {"Authorization" => "Bearer #{token}"})
+agent = Agent.new(Claude.new, server.instructions, server.tools) if server.is_a?(McpServer)
+```
+
+Over Streamable HTTP, with protocol 2026-07-28 or the older one with a handshake. `server.skipped`
+names the tools it could not take and why. A server you do not run yourself deserves a guard.
+
+A tool of your own may answer with pictures too: `ToolOutput.new("the screen", [Image.new("image/png", base64)])`.
 
 ## Agents together
 
@@ -100,7 +116,8 @@ iygent's own tests run on it: `iyi test test`.
 
 ## Not here yet
 
-Images and files, structured output, embeddings, MCP, and saving a conversation to disk. OpenRouter
+Images and files in a prompt, structured output, embeddings, MCP over stdio, and saving a
+conversation to disk. OpenRouter
 reasoning details are not sent back between turns.
 
 Apache-2.0

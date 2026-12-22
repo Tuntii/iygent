@@ -24,8 +24,9 @@ end
 def answer(args : String) : String
   result = Search.tool("search", "Looks things up").run(JSON.parse(args))
   case result
-  in String    then "ok: " + result
-  in ToolError then "error: " + result.message
+  in String               then "ok: " + result
+  in ::Iygent::ToolOutput then result.text
+  in ToolError            then "error: " + result.message
   end
 end
 

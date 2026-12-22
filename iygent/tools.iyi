@@ -12,25 +12,46 @@ pub struct ToolError
   end
 end
 
+# A picture for the model: *type* is its media type, *data* its bytes in base64. The provider takes
+# PNG, JPEG, GIF and WebP.
+pub struct Image
+  getter type : String
+  getter data : String
+
+  def initialize(@type : String, @data : String)
+  end
+end
+
+# What a tool answers when text is not enough.
+pub struct ToolOutput
+  getter text : String
+  getter images : Array(Image)
+
+  def initialize(@text : String, @images : Array(Image))
+  end
+end
+
 pub class Tool
   getter name : String
   getter description : String
   getter schema : Any
-  @run : Proc(Any, String | ToolError)
+  @run : Proc(Any, String | ToolOutput | ToolError)
 
   # A tool written by hand, for one that needs state of its own or a schema `derive tool` cannot
-  # write. *schema* is the JSON Schema of the arguments object, and *run* checks them itself.
-  def initialize(@name : String, @description : String, schema : String, @run : Proc(Any, String | ToolError))
+  # write. *schema* is the JSON Schema of the arguments object, and *run* checks them itself; it
+  # answers a String, a ToolOutput or a ToolError.
+  def initialize(@name : String, @description : String, schema : String, run : Proc(Any, R)) forall R
     @schema = JSON.parse(schema)
+    @run = ->(args : Any) : String | ToolOutput | ToolError { run.call(args) }
   end
 
   # What `derive tool` makes: *call* reads its fields from the reader and is answered only when it
   # found nothing wrong.
-  def self.derived(name : String, description : String, schema : String, call : Proc(ArgReader, String | ToolError)) : Tool
-    new(name, description, schema, ->(args : Any) : String | ToolError { call.call(ArgReader.new(args)) })
+  def self.derived(name : String, description : String, schema : String, call : Proc(ArgReader, String | ToolOutput | ToolError)) : Tool
+    new(name, description, schema, ->(args : Any) : String | ToolOutput | ToolError { call.call(ArgReader.new(args)) })
   end
 
-  def run(args : Any) : String | ToolError
+  def run(args : Any) : String | ToolOutput | ToolError
     @run.call(args)
   end
 end

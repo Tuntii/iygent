@@ -1,0 +1,270 @@
+# Tools from an MCP server, over Streamable HTTP.
+#
+#     server = McpServer.connect("http://localhost:3101/mcp", {"Authorization" => "Bearer ..."})
+#     agent = Agent.new(Claude.new, server.instructions, server.tools) if server.is_a?(McpServer)
+#
+# It speaks protocol 2026-07-28, and to a server that does not know that one the older protocol with
+# its handshake and session. What a server says about its tools is its own claim: put a guard on an
+# agent that uses one you do not run yourself.
+#
+# shortcut: tools alone, over HTTP. No stdio servers, resources, prompts or sign-in, and an older
+# server's `ping` in the middle of a call is not answered; add each when a program needs it.
+
+module iygent/mcp
+
+import std/base64::{Base64}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{JSON, Any}
+import std/socket::{SocketError}
+import std/sse::{EventParser}
+import iygent/read::{int_at, list_at, text_at, value_at}
+import iygent/tools::{Image, Tool, ToolError, ToolOutput}
+
+NEW      = "2026-07-28"
+OLD      = "2025-11-25"
+START_MS = 30_000
+# A tool may be silent for as long as it works.
+CALL_MS  = 600_000
+PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+# *status* is the HTTP status, 0 for an error in a 200 and -1 when no answer came.
+pub struct McpError
+  getter message : String
+  getter status : Int32
+
+  def initialize(@message : String, @status : Int32 = 0)
+  end
+end
+
+pub class McpServer
+  # How the server wants its tools used, for the agent's instructions; often empty.
+  getter instructions : String = ""
+  getter tools : Array(Tool) = [] of Tool
+  # The tools left out, each with the reason.
+  getter skipped : Array(String) = [] of String
+  @url : String
+  @headers : Hash(String, String)
+  @old : Bool = false
+  @version : String = OLD
+  @session : String = ""
+  @last_id : Int32 = 0
+
+  # Connects and reads the list of tools. *prefix* goes before each tool's name, to keep two
+  # servers' tools apart.
+  def self.connect(url : String, headers : Hash(String, String) = {} of String => String, prefix : String = "") : McpServer | McpError
+    server = new(url, headers)
+    server.start(prefix) || server
+  end
+
+  def initialize(@url : String, @headers : Hash(String, String))
+  end
+
+  protected def start(prefix : String) : McpError?
+    nothing = {} of String => Any
+    found = request("server/discover", nothing, START_MS)
+    if found.is_a?(McpError)
+      # Neither a missing server nor a wrong token is a sign of an old one.
+      return found if found.status == -1 || found.status == 401 || found.status == 403
+      @old = true
+    else
+      @instructions = text_at(found, "instructions") || ""
+      @old = !list_at(found, "supportedVersions").any? { |version| version.as_s? == NEW }
+    end
+    if @old
+      problem = greet
+      return problem if problem
+    end
+    list(prefix)
+  end
+
+  # Ends an older server's session; a newer one has none.
+  def close : Nil
+    return if @session.empty?
+    HTTP.open("DELETE", @url, headers("", ""), "", redirects: 0, timeout_ms: START_MS) { |response| response.status }
+    @session = ""
+  end
+
+  # The older protocol's handshake.
+  private def greet : McpError?
+    @session = ""
+    hello = request("initialize", {
+      "protocolVersion" => Any.new(OLD),
+      "capabilities"    => Any.new({} of String => Any),
+      "clientInfo"      => client,
+    }, START_MS)
+    return hello if hello.is_a?(McpError)
+    @version = text_at(hello, "protocolVersion") || OLD
+    @instructions = text_at(hello, "instructions") || ""
+    done = post({"jsonrpc" => Any.new("2.0"), "method" => Any.new("notifications/initialized")}, headers("", ""), START_MS, 0)
+    done.is_a?(McpError) ? done : nil
+  end
+
+  private def list(prefix : String) : McpError?
+    cursor : String? = nil
+    # A server whose pages never end is stopped at a hundred.
+    100.times do
+      params = {} of String => Any
+      if from = cursor
+        params["cursor"] = Any.new(from)
+      end
+      page = request("tools/list", params, START_MS)
+      return page if page.is_a?(McpError)
+      list_at(page, "tools").each { |tool| add(tool, prefix) }
+      cursor = text_at(page, "nextCursor")
+      return nil if cursor.nil?
+    end
+    nil
+  end
+
+  private def add(tool : Any, prefix : String) : Nil
+    name = text_at(tool, "name") || ""
+    # Providers take fewer characters in a name than MCP does.
+    shown = String.build do |text|
+      (prefix + name).each_char { |char| text << (char.ascii_alphanumeric? || char == '-' ? char : '_') }
+    end
+    schema = value_at(tool, "inputSchema")
+    if name.empty? || schema.nil? || schema.as_h?.nil?
+      @skipped << "#{name}: it has no name or no input schema"
+    elsif shown.bytesize > 64
+      @skipped << "#{name}: the name is longer than 64 characters"
+    elsif @tools.any? { |other| other.name == shown }
+      @skipped << "#{name}: another tool is called #{shown}"
+    elsif schema.to_json.includes?("\"x-mcp-header\"")
+      # shortcut: such an argument must also be sent as a header; write that when a server needs it.
+      @skipped << "#{name}: it wants arguments in HTTP headers"
+    else
+      @tools << Tool.new(shown, text_at(tool, "description") || "", schema.to_json, ->(args : Any) : String | ToolOutput | ToolError { call(name, args) })
+    end
+  end
+
+  private def call(name : String, args : Any) : String | ToolOutput | ToolError
+    return ToolError.new("the arguments must be a JSON object") if args.as_h?.nil?
+    params = {"name" => Any.new(name), "arguments" => args}
+    session = @session
+    result = request("tools/call", params, CALL_MS)
+    if result.is_a?(McpError) && result.status == 404 && !session.empty?
+      # The server forgot the session, so it did not run the call either. Another call may have
+      # started the new one already.
+      problem = session == @session ? greet : nil
+      return ToolError.new(problem.message) if problem
+      result = request("tools/call", params, CALL_MS)
+    end
+    return ToolError.new(result.message) if result.is_a?(McpError)
+    kind = text_at(result, "resultType") || "complete"
+    return ToolError.new("the server answered '#{kind}', which this client cannot go on from") unless kind == "complete"
+    read(result)
+  end
+
+  private def read(result : Any) : String | ToolOutput | ToolError
+    texts = [] of String
+    images = [] of Image
+    list_at(result, "content").each do |part|
+      type = text_at(part, "type") || "nothing"
+      media = text_at(part, "mimeType") || ""
+      data = text_at(part, "data")
+      if type == "text"
+        texts << (text_at(part, "text") || "")
+      elsif type == "image" && data && PICTURES.includes?(media)
+        images << Image.new(media, data)
+      elsif type == "resource" && (text = text_at(part, "resource", "text"))
+        texts << text
+      else
+        texts << "[#{type} #{text_at(part, "uri") || text_at(part, "resource", "uri") || media}]"
+      end
+    end
+    if texts.empty? && images.empty? && (data = value_at(result, "structuredContent"))
+      texts << data.to_json
+    end
+    text = texts.join("\n")
+    failed = value_at(result, "isError")
+    return ToolError.new(text) if failed && failed.as_bool?
+    images.empty? ? text : ToolOutput.new(text, images)
+  end
+
+  private def client : Any
+    Any.new({"name" => Any.new("iygent"), "version" => Any.new("0.1.0")})
+  end
+
+  private def headers(method : String, name : String) : Hash(String, String)
+    headers = {"Content-Type" => "application/json", "Accept" => "application/json, text/event-stream"}
+    @headers.each { |key, value| headers[key] = value }
+    if !@old
+      headers["MCP-Protocol-Version"] = NEW
+      headers["Mcp-Method"] = method
+      headers["Mcp-Name"] = plain?(name) ? name : "=?base64?#{Base64.encode(name)}?=" unless name.empty?
+    elsif method != "initialize"
+      headers["MCP-Protocol-Version"] = @version
+      headers["Mcp-Session-Id"] = @session unless @session.empty?
+    end
+    headers
+  end
+
+  # Whether *name* may stand in a header as it is.
+  private def plain?(name : String) : Bool
+    name == name.strip && !name.starts_with?("=?base64?") && name.chars.all? { |char| char.ord >= 32 && char.ord < 127 }
+  end
+
+  # Asks and answers the `result`.
+  private def request(method : String, params : Hash(String, Any), wait : Int32) : Any | McpError
+    @last_id = @last_id + 1
+    id = @last_id
+    unless @old
+      params = params.merge({"_meta" => Any.new({
+        "io.modelcontextprotocol/protocolVersion"    => Any.new(NEW),
+        "io.modelcontextprotocol/clientInfo"         => client,
+        "io.modelcontextprotocol/clientCapabilities" => Any.new({} of String => Any),
+      })})
+    end
+    message = {"jsonrpc" => Any.new("2.0"), "id" => Any.new(id.to_i64), "method" => Any.new(method), "params" => Any.new(params)}
+    name = params["name"]?
+    post(message, headers(method, (name.nil? ? nil : name.as_s?) || ""), wait, id)
+  end
+
+  # Sends *message* and waits for the answer to *id*; 0 waits for none. No redirects: they would
+  # take the caller's token along.
+  private def post(message : Hash(String, Any), headers : Hash(String, String), wait : Int32, id : Int32) : Any | McpError
+    result = HTTP.open("POST", @url, headers, Any.new(message).to_json, redirects: 0, timeout_ms: wait) do |response|
+      if text_at(Any.new(message), "method") == "initialize"
+        @session = response.header("mcp-session-id") || ""
+      end
+      receive(response, id)
+    end
+    case result
+    in Any, McpError then result
+    in Cancelled     then McpError.new("cancelled", -1)
+    in SocketError   then McpError.new(result.message, -1)
+    in HTTPError     then McpError.new(result.message, -1)
+    end
+  end
+
+  private def receive(response : Response, id : Int32) : Any | McpError
+    if response.status >= 300
+      problem = text_at(JSON.parse?(response.body), "error", "message")
+      return McpError.new("HTTP #{response.status}#{problem ? ": " + problem : ""}", response.status)
+    end
+    return Any.new(nil) if id == 0
+    unless (response.header("content-type") || "").downcase.starts_with?("text/event-stream")
+      return answer(JSON.parse?(response.body), id) || McpError.new("the server's answer is not one to the request")
+    end
+    parser = EventParser.new
+    found : Any | McpError | Nil = nil
+    while true
+      piece = response.body_io.read
+      return McpError.new("cancelled", -1) if piece.is_a?(Cancelled)
+      return McpError.new(piece.message, -1) if piece.is_a?(SocketError) || piece.is_a?(HTTPError)
+      return McpError.new("the stream ended without an answer", -1) if piece.empty?
+      # Before the answer come notifications, which nobody here waits for.
+      parser.feed(piece) { |event| found = found || answer(JSON.parse?(event.data), id) }
+      if done = found
+        return done
+      end
+    end
+  end
+
+  # What *message* answers to the request *id*; nil when it is about something else.
+  private def answer(message : Any?, id : Int32) : Any | McpError | Nil
+    return nil if message.nil? || int_at(message, "id") != id
+    return McpError.new(text_at(message, "error", "message") || "an error without a message") if value_at(message, "error")
+    value_at(message, "result")
+  end
+end
