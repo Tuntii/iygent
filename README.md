@@ -5,6 +5,10 @@ and prompts; iygent does the requests, the streaming, the retries and the tool l
 
 The name is iyi + agent.
 
+```
+iyi get github.com/tuntii/iygent
+```
+
 ```iyi
 module weather
 
