@@ -88,6 +88,9 @@ pub struct ModelError
   end
 end
 
+impl Error for ModelError
+end
+
 # Builds a reply out of a stream's events. A provider has one of its own.
 pub abstract class Reply
   # One event's data. Answers an error to give up.

@@ -12,6 +12,9 @@ pub struct ToolError
   end
 end
 
+impl Error for ToolError
+end
+
 # A picture for the model: *type* is its media type, *data* its bytes in base64. The provider takes
 # PNG, JPEG, GIF and WebP.
 pub struct Image

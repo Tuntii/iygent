@@ -88,20 +88,21 @@ pub class Agent
     group do |g|
       tasks = calls.map_with_index do |call, index|
         refusal = refusals[index]
-        g.spawn { refusal ? ToolError.new(refusal) : perform(call) }
+        g.spawn { refusal ? ToolResult.new(call.id, refusal, true) : finish(call) }
       end
-      answers = [] of ToolResult
-      tasks.each_with_index do |task, index|
-        id = calls[index].id
-        value = task.value
-        answers << case value
-        in String     then ToolResult.new(id, value, false)
-        in ToolOutput then ToolResult.new(id, value.text, false, value.images)
-        in ToolError  then ToolResult.new(id, value.message, true)
-        in Panicked   then ToolResult.new(id, "the tool crashed: #{value.text}", true)
-        end
-      end
-      answers
+      tasks.map { |task| task.value.or_panic }
+    end
+  end
+
+  # Runs one call in a group of its own: an error or a crash that reached the turn's group would
+  # cancel the calls beside it.
+  private def finish(call : ToolCall) : ToolResult
+    value = group { |g| g.spawn { perform(call) }.value }
+    case value
+    in String     then ToolResult.new(call.id, value, false)
+    in ToolOutput then ToolResult.new(call.id, value.text, false, value.images)
+    in ToolError  then ToolResult.new(call.id, value.message, true)
+    in Panicked   then ToolResult.new(call.id, "the tool crashed: #{value.text}", true)
     end
   end
 

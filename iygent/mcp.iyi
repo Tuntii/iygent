@@ -36,6 +36,9 @@ pub struct McpError
   end
 end
 
+impl Error for McpError
+end
+
 pub class McpServer
   # How the server wants its tools used, for the agent's instructions; often empty.
   getter instructions : String = ""
