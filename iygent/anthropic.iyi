@@ -94,6 +94,11 @@ pub class Claude < Model
     fields
   end
 
+  def shaped(schema : Any) : Hash(String, Any)?
+    format = {"type" => Any.new("json_schema"), "schema" => schema}
+    {"output_config" => Any.new({"format" => Any.new(format)})}
+  end
+
   def reply : Reply
     ClaudeReply.new
   end

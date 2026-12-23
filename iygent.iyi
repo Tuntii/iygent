@@ -23,12 +23,14 @@
 
 module iygent
 
+pub import iygent/shapes
 pub import iygent/tools
 pub import iygent/models
 pub import iygent/anthropic
 pub import iygent/chat_completions
 pub import iygent/agents
 pub import iygent/mcp
+pub import iygent/providers
 
 pub alias Agent = ::Iygent::Agents::Agent
 pub alias Claude = ::Iygent::Anthropic::Claude
@@ -40,9 +42,17 @@ pub alias Usage = ::Iygent::Models::Usage
 pub alias Image = ::Iygent::Tools::Image
 pub alias McpError = ::Iygent::Mcp::McpError
 pub alias McpServer = ::Iygent::Mcp::McpServer
+pub alias Provider = ::Iygent::Providers::Provider
 pub alias Tool = ::Iygent::Tools::Tool
 pub alias ToolOutput = ::Iygent::Tools::ToolOutput
 pub alias ToolError = ::Iygent::Tools::ToolError
+
+# A model by its provider's name and its own, for a program that takes it from a setting:
+# `model("groq:openai/gpt-oss-120b")`. The key comes from the provider's variable unless given.
+pub def model(name : String, key : String? = nil, base_url : String? = nil, extra : String = "{}",
+              headers : Hash(String, String) = {} of String => String) : Model | ModelError
+  Provider.model(name, key, base_url, extra, headers)
+end
 
 # Describes a tool's field to the model.
 pub annotation Param
@@ -51,43 +61,53 @@ end
 # Turns a struct into a tool: its fields are the arguments, its `call` the work. The JSON Schema
 # comes from the fields; one that may be nil is optional. The model writes the arguments, so they
 # are never trusted: a missing or mistyped one is a `ToolError` that goes back to the model, not a
-# panic. Field types: String, Bool, Int32, Int64, Float64, Array(String), each also with `?`;
-# another type is a compile error that names the field.
+# panic. A field is a String, Bool, Int32, Int64, Float64, an enum, a type with `derive shape`, or an
+# Array of one of these; another type is a compile error.
 pub macro tool(declaration)
-  def initialize(args : ::Iygent::Tools::ArgReader)
-    {% for field in declaration[:fields] %}
-      {% name = field[:name][1..] %}
-      {% optional = field[:type].nilable? %}
-      {% type = field[:type].stringify.gsub(/[\s?|()]|::|Nil/, "") %}
-      {% reads = {"String" => ["string", "\"\""], "Bool" => ["bool", "false"], "Int32" => ["int32", "0"], "Int64" => ["int64", "0_i64"], "Float64" => ["float64", "0.0"], "ArrayString" => ["strings", "[] of String"]} %}
-      {% unless reads[type] %}
-        {% raise "derive tool: field '#{name.id}' is #{field[:type]}; a tool takes String, Bool, Int32, Int64, Float64 or Array(String)" %}
-      {% end %}
-      {{ field[:name].id }} = args.{{ reads[type][0].id }}({{ name }}, {{ optional }}){% unless optional %} || {{ reads[type][1].id }}{% end %}
-    {% end %}
-  end
+  ::Iygent.fields({ {% for field in declaration[:fields] %}{{ field[:name][1..] }} => {{ field[:type].nilable? }}, {% end %} })
 
   # The JSON Schema of the arguments.
   def self.tool_schema : String
-    schema = ::Iygent::Tools::Schema.new
-    {% for field in declaration[:fields] %}
-      {% name = field[:name][1..] %}
-      {% type = field[:type].stringify.gsub(/[\s?|()]|::|Nil/, "") %}
-      {% types = {"String" => "string", "Bool" => "boolean", "Float64" => "number", "ArrayString" => "strings"} %}
-      \{% if param = @type.instance.instance_vars.find { |ivar| ivar.name.stringify == {{ name }} }.annotation(::Iygent::Param) %}
-        schema.field({{ name }}, {{ types[type] || "integer" }}, {{ field[:type].nilable? }}, \{{ param[0] }})
-      \{% else %}
-        schema.field({{ name }}, {{ types[type] || "integer" }}, {{ field[:type].nilable? }})
-      \{% end %}
-    {% end %}
-    schema.to_s
+    learned.object(false).to_json
   end
 
   def self.tool(name : String, description : String) : ::Iygent::Tools::Tool
-    ::Iygent::Tools::Tool.derived(name, description, tool_schema, ->(args : ::Iygent::Tools::ArgReader) : String | ::Iygent::Tools::ToolOutput | ::Iygent::Tools::ToolError {
+    ::Iygent::Tools::Tool.derived(name, description, tool_schema, ->(args : ::Iygent::Shapes::Reader) : String | ::Iygent::Tools::ToolOutput | ::Iygent::Tools::ToolError {
       value = new(args)
       problem = args.error
       problem ? ::Iygent::Tools::ToolError.new(problem) : value.call
     })
+  end
+end
+
+# Makes a struct an answer `Agent#ask` can give, and a type the fields of another may have. Its own
+# fields are those of `derive tool`. A type cannot hold itself.
+pub macro shape(declaration)
+  ::Iygent.fields({ {% for field in declaration[:fields] %}{{ field[:name][1..] }} => {{ field[:type].nilable? }}, {% end %} })
+end
+
+# What both derives write: *fields* holds each field's name and whether it may be nil. The type is
+# asked of the field (`typeof`): written out, one that is not `pub` would not be found from here.
+pub macro fields(fields)
+  def initialize(args : ::Iygent::Shapes::Reader)
+    {% for name, optional in fields %}
+      @{{ name.id }} = args.field{% if optional %}?{% end %}({{ name }}, typeof(@{{ name.id }}{% if optional %} || raise(""){% end %}))
+    {% end %}
+  end
+
+  # The JSON Schema of this type, as a provider wants it for an answer.
+  def self.json_schema : ::Std::Json::Any
+    learned.object(true)
+  end
+
+  private def self.learned : ::Iygent::Shapes::Reader
+    reader = ::Iygent::Shapes::Reader.learning
+    new(reader)
+    {% for name, optional in fields %}
+      \{% if param = @type.instance.instance_vars.find { |ivar| ivar.name.stringify == {{ name }} }.annotation(::Iygent::Param) %}
+        reader.describe({{ name }}, \{{ param[0] }})
+      \{% end %}
+    {% end %}
+    reader
   end
 end

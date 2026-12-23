@@ -1,0 +1,195 @@
+# A type's JSON Schema, and the type read out of what a model wrote. `derive tool` and `derive shape`,
+# in the root module, write each type's own part of it.
+
+module iygent/shapes
+
+import std/json::{JSON, Any}
+import std/text
+
+# Reads an object's fields, each as the field's own type. A model wrote the object, so nothing in it
+# is trusted: what is missing or of another kind is a problem to tell the model, not a panic. A field
+# gets a value either way, an empty one if need be, so ask for `error` before using them.
+pub class Reader
+  @fields : Hash(String, Any) = {} of String => Any
+  # Shared with the readers of the objects inside this one.
+  @problems : Array(String)
+  @path : String
+  # The fields asked for, when this reader is there to learn them and not to read.
+  @learned : Hash(String, Hash(String, Any))? = nil
+  @optional : Array(String) = [] of String
+
+  def initialize(value : Any?, what : String, @problems : Array(String) = [] of String, @path : String = "")
+    fields = value.nil? ? nil : value.as_h?
+    if fields
+      @fields = fields
+    else
+      @problems << "#{what} must be a JSON object#{value.nil? ? "" : ", not #{value.kind}"}"
+    end
+  end
+
+  def self.learning : Reader
+    reader = new(nil, "")
+    reader.learn
+    reader
+  end
+
+  protected def learn : Nil
+    @learned = {} of String => Hash(String, Any)
+  end
+
+  # The first problem met.
+  def error : String?
+    @problems[0]?
+  end
+
+  def field(name : String, type : T.class) : T forall T
+    if learned = @learned
+      learned[name] = schema(type)
+    end
+    found = @fields[name]?
+    if found.nil? || found.raw.nil?
+      @problems << "missing required field '#{@path}#{name}'"
+      found = nil
+    end
+    value(found, "#{@path}#{name}", type)
+  end
+
+  # A field that may be absent or null.
+  def field?(name : String, type : T.class) : T? forall T
+    if learned = @learned
+      learned[name] = schema(type)
+      @optional << name
+    end
+    found = @fields[name]?
+    found.nil? || found.raw.nil? ? nil : value(found, "#{@path}#{name}", type)
+  end
+
+  def describe(name : String, text : String) : Nil
+    if learned = @learned
+      learned[name]["description"] = Any.new(text)
+    end
+  end
+
+  # The schema of the object whose fields were asked for. *strict* is what an answer's schema has to
+  # be: every field required, and null a choice where one may be absent. A tool's just leaves such a
+  # field out of the required ones.
+  def object(strict : Bool) : Any
+    properties = {} of String => Any
+    required = [] of Any
+    (@learned || {} of String => Hash(String, Any)).each do |name, property|
+      optional = @optional.includes?(name)
+      required << Any.new(name) if strict || !optional
+      if strict && optional
+        about = property.delete("description")
+        property = {"anyOf" => Any.new([Any.new(property), Any.new({"type" => Any.new("null")})])}
+        property["description"] = about if about
+      end
+      properties[name] = Any.new(property)
+    end
+    Any.new({
+      "type"                 => Any.new("object"),
+      "properties"           => Any.new(properties),
+      "required"             => Any.new(required),
+      "additionalProperties" => Any.new(false),
+    })
+  end
+
+  # A problem already told keeps its place: *found* is nil only after one.
+  private def wrong(at : String, wanted : String, found : Any?) : Nil
+    @problems << "field '#{at}' must be #{wanted}, not #{found.kind}" if found
+  end
+
+  private def value(found : Any?, at : String, type : String.class) : String
+    read = found.nil? ? nil : found.as_s?
+    wrong(at, "a string", found) if read.nil?
+    read || ""
+  end
+
+  private def value(found : Any?, at : String, type : Bool.class) : Bool
+    read = found.nil? ? nil : found.as_bool?
+    wrong(at, "a boolean", found) if read.nil?
+    read || false
+  end
+
+  private def value(found : Any?, at : String, type : Int32.class) : Int32
+    read = found.nil? ? nil : found.as_i?
+    wrong(at, "a 32-bit integer", found) if read.nil?
+    read || 0
+  end
+
+  private def value(found : Any?, at : String, type : Int64.class) : Int64
+    read = found.nil? ? nil : found.as_i64?
+    wrong(at, "an integer", found) if read.nil?
+    read || 0_i64
+  end
+
+  private def value(found : Any?, at : String, type : Float64.class) : Float64
+    whole = found.nil? ? nil : found.as_i64?
+    return whole.to_f64 if whole
+    read = found.nil? ? nil : found.as_f?
+    wrong(at, "a number", found) if read.nil?
+    read || 0.0
+  end
+
+  private def value(found : Any?, at : String, type : Array(T).class) : Array(T) forall T
+    items = found.nil? ? nil : found.as_a?
+    wrong(at, "an array", found) if items.nil?
+    read = [] of T
+    (items || [] of Any).each_with_index { |item, index| read << value(item, "#{at}[#{index}]", T) }
+    read
+  end
+
+  private def value(found : Any?, at : String, type : T.class) : T forall T
+    {% if T < ::Enum %}
+      text = ((found.nil? ? nil : found.as_s?) || "").downcase
+      names = {{ T.constants.map(&.stringify.underscore) }}
+      names.each_with_index { |name, index| return T.values[index] if name == text }
+      wrong(at, "one of #{names.join(", ")}", found)
+      T.values[0]
+    {% else %}
+      T.new(Reader.new(found, "field '#{at}'", @problems, at + "."))
+    {% end %}
+  end
+end
+
+pub def schema(type : String.class) : Hash(String, Any)
+  {"type" => Any.new("string")}
+end
+
+pub def schema(type : Bool.class) : Hash(String, Any)
+  {"type" => Any.new("boolean")}
+end
+
+pub def schema(type : Int32.class) : Hash(String, Any)
+  {"type" => Any.new("integer")}
+end
+
+pub def schema(type : Int64.class) : Hash(String, Any)
+  {"type" => Any.new("integer")}
+end
+
+pub def schema(type : Float64.class) : Hash(String, Any)
+  {"type" => Any.new("number")}
+end
+
+pub def schema(type : Array(T).class) : Hash(String, Any) forall T
+  {"type" => Any.new("array"), "items" => Any.new(schema(T))}
+end
+
+pub def schema(type : T.class) : Hash(String, Any) forall T
+  {% if T < ::Enum %}
+    names = {{ T.constants.map(&.stringify.underscore) }}
+    {"type" => Any.new("string"), "enum" => Any.new(names.map { |name| Any.new(name) })}
+  {% elsif T.class.has_method?("json_schema") %}
+    T.json_schema.as_h
+  {% else %}
+    {% raise "a model cannot fill in a #{T}: a field is a String, Bool, Int32, Int64, Float64, an enum, a type with `derive shape`, or an Array of one of these, and `?` makes it optional" %}
+  {% end %}
+end
+
+# The JSON object in what a model wrote, with or without words and a code fence around it.
+pub def object_in(text : String) : Any?
+  from = text.index('{')
+  to = text.rindex('}')
+  from.nil? || to.nil? || to < from ? nil : JSON.parse?(text[from, to - from + 1])
+end

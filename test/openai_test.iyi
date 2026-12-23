@@ -79,6 +79,61 @@ with_fake([Answer.new(401, %({"error":{"message":"User not found.","code":401}})
   assert_eq kind(Agent.new(OpenAI.new("m", key: "k", base_url: fake.url)).run("hi")), "http_401", "a kind to go by"
 end
 
+# What a server wants back with its calls. DeepSeek refuses a second turn without its reasoning, and
+# Gemini one without the signature on its call.
+def second(fake : Fake) : Any
+  agent = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url), "", [Weather.tool("weather", "Forecast")])
+  assert_eq kind(agent.run("Weather?")), "answered: It is sunny.", "goes on after the tools"
+  fake.bodies[1]["messages"][1]
+end
+
+ankara = %("function":{"name":"weather","arguments":"{\\"city\\":\\"Ankara\\"}"})
+izmir = %("function":{"name":"weather","arguments":"{\\"city\\":\\"Izmir\\"}"})
+with_fake([events([
+  delta(%({"role":"assistant","content":null,"reasoning_content":"Which "})), delta(%({"reasoning_content":"city?"})),
+  piece(0, %("id":"a",#{ankara})), delta("{}", %("tool_calls")), "[DONE]",
+]), said]) do |fake|
+  assert_eq second(fake)["reasoning_content"].as_s, "Which city?", "reasoning goes back whole"
+end
+with_fake([events([
+  delta(%({"reasoning":"Which","reasoning_details":[{"type":"reasoning.text","index":0,"text":"Which ","format":"f"}]})),
+  delta(%({"reasoning":" city","reasoning_details":[{"type":"reasoning.text","index":0,"text":"city?"},{"type":"reasoning.text","index":0,"text":null,"signature":"sig"}]})),
+  delta(%({"reasoning_details":[{"type":"reasoning.encrypted","index":1,"id":"r","data":"AAAA"}]})),
+  piece(0, %("id":"a",#{ankara})), delta("{}", %("tool_calls")), "[DONE]",
+]), said]) do |fake|
+  sent = second(fake)
+  assert_eq sent["reasoning_details"].to_json, %([{"type":"reasoning.text","index":0,"text":"Which city?","format":"f","signature":"sig"},{"type":"reasoning.encrypted","index":1,"id":"r","data":"AAAA"}]), "pieces of one detail joined"
+  assert sent["reasoning"]?.nil?, "the plain copy is not sent"
+end
+with_fake([events([
+  piece(0, %("id":"a","extra_content":{"google":{"thought_signature":"sig"}},#{ankara})), piece(0, %("id":"b",#{izmir})),
+  delta("{}", %("stop")), "[DONE]",
+]), said]) do |fake|
+  both = second(fake)["tool_calls"]
+  assert_eq both[0]["extra_content"].to_json, %({"google":{"thought_signature":"sig"}}), "a field of the call survives"
+  assert_eq both[1].to_json, %({"id":"b","type":"function","function":{"name":"weather","arguments":"{\\"city\\":\\"Izmir\\"}"}}), "another id at the same index is another call"
+  assert_eq fake.bodies[1]["messages"][3]["content"].as_s, "sunny in Izmir", "and is answered"
+end
+
+# Mistral writes its text in parts once it thinks.
+parts = delta(%({"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]},{"type":"text","text":"sun"}]}))
+with_fake([events([parts, delta(%({"content":"ny"}), %("stop"))])]) do |fake|
+  assert_eq kind(Agent.new(OpenAI.new("m", key: "k", base_url: fake.url)).run("hi")), "answered: sunny", "the text parts"
+end
+
+# Gemini puts its error in an array.
+with_fake([Answer.new(400, %([{"error":{"code":400,"message":"Bad key.","status":"INVALID_ARGUMENT"}}]))]) do |fake|
+  answer = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url)).run("hi")
+  assert_eq answer.is_a?(ModelError) ? answer.message : answer, "Bad key.", "the message, not the JSON around it"
+end
+
+# null in *extra* takes a field out: some servers refuse one they do not know.
+with_fake([said]) do |fake|
+  Agent.new(OpenAI.new("m", key: "k", base_url: fake.url, extra: %({"stream_options":null,"seed":1}))).run("hi")
+  assert fake.bodies[0]["stream_options"]?.nil?, "gone"
+  assert_eq fake.bodies[0]["seed"].as_i, 1, "added"
+end
+
 router = OpenAI.openrouter("vendor/model", key: "k")
 assert_eq router.base_url + router.path, "https://openrouter.ai/api/v1/chat/completions", "openrouter's address"
 assert_eq router.key_name, "OPENROUTER_API_KEY", "openrouter's key"

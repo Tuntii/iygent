@@ -115,7 +115,7 @@ pub abstract class Model
   getter headers : Hash(String, String)
 
   # *extra* is a JSON object laid over every request body, so a field the provider added yesterday
-  # works today. *headers* is the same for headers.
+  # works today; null takes a field out. *headers* is the same for headers.
   def initialize(@model : String, @base_url : String, @key : String?, extra : String, @headers : Hash(String, String))
     @extra = JSON.parse(extra).as_h
   end
@@ -132,16 +132,33 @@ pub abstract class Model
   abstract def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
   abstract def reply : Reply
 
+  # The fields that hold the reply to a JSON Schema; nil when the server has none, and the schema
+  # then goes into the instructions.
+  def shaped(schema : Any) : Hash(String, Any)?
+    nil
+  end
+
   # Sends the conversation and answers the model's next turn; *on_text* gets the text as it arrives.
   # Temporary failures are tried again, but not once text was handed out: it would come twice.
-  def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil)) : Turn | ModelError
+  # *schema* is the JSON Schema the reply has to fit.
+  def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
     key = @key
     return ModelError.new("no_key", "no API key: set #{key_name}") if key.nil? || key.empty?
     headers = {"Content-Type" => "application/json", "Accept" => "text/event-stream"}
     auth(key).each { |name, value| headers[name] = value }
     @headers.each { |name, value| headers[name] = value }
+    shape = schema.nil? ? nil : shaped(schema)
+    if schema && shape.nil?
+      system = "#{system}\n\nAnswer with one JSON object that fits this JSON Schema, and with nothing else:\n#{schema.to_json}".strip
+    end
     fields = body(system, messages, tools)
-    @extra.each { |name, value| fields[name] = value }
+    @extra.each { |name, value| value.raw.nil? ? fields.delete(name) : (fields[name] = value) }
+    # One level deep: Claude's schema shares a field with its effort.
+    (shape || {} of String => Any).each do |name, value|
+      before = fields[name]?
+      inside = before.nil? ? nil : before.as_h?
+      fields[name] = inside ? Any.new(inside.merge(value.as_h)) : value
+    end
     text = Any.new(fields).to_json
 
     spoke = false
@@ -203,6 +220,9 @@ pub abstract class Model
       wait = seconds.clamp(0, 3600) * 1000
     end
     data = JSON.parse?(text)
+    # Gemini's comes in a list of one.
+    list = data.nil? ? nil : data.as_a?
+    data = list[0]? if list
     Model.error(value_at(data, "error"), response.status, wait) || ModelError.new("http_#{response.status}", text.empty? ? "HTTP #{response.status}" : text, response.status, wait)
   end
 

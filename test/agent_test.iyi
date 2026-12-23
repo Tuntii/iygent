@@ -88,6 +88,7 @@ def chain(fake : Fake) : String | ModelError
   second = Agent.new(model(fake)).run("write from #{first}")!
   "#{first}, #{second}"
 end
+
 with_fake([said("an outline"), said("a text"), Answer.new(400, %({"error":{"type":"bad","message":"no"}}))]) do |fake|
   assert_eq show(chain(fake)), "an outline, a text", "each step gets the one before"
   assert_eq fake.bodies[1]["messages"][0]["content"].as_s, "write from an outline", "the second prompt"

@@ -15,6 +15,8 @@ pub class OpenAI < Model
   API        = "https://api.openai.com/v1"
   OPENROUTER = "https://openrouter.ai/api/v1"
 
+  # Whether the server takes a JSON Schema for the reply. Some do not, or not in a stream.
+  property schemas : Bool = true
   @key_name : String
 
   def initialize(model : String, key : String? = nil, base_url : String? = nil, @key_name : String = "OPENAI_API_KEY",
@@ -81,6 +83,12 @@ pub class OpenAI < Model
     fields
   end
 
+  def shaped(schema : Any) : Hash(String, Any)?
+    return nil unless @schemas
+    format = {"name" => Any.new("answer"), "strict" => Any.new(true), "schema" => schema}
+    {"response_format" => Any.new({"type" => Any.new("json_schema"), "json_schema" => Any.new(format)})}
+  end
+
   def reply : Reply
     OpenAIReply.new
   end
@@ -91,15 +99,23 @@ class OpenCall
   property id : String = ""
   property name : String = ""
   property text : String::Builder = String::Builder.new
+  # What a server put beside the function, such as Gemini's signature, which it wants back.
+  getter fields : Hash(String, Any) = {} of String => Any
 
   def initialize
   end
 end
 
-# shortcut: OpenRouter's `reasoning_details` are not sent back, add them when a model needs them.
 class OpenAIReply < Reply
   @text : String::Builder = String::Builder.new
   @open : Array(OpenCall) = [] of OpenCall
+  # Where in `@open` the call of a server's index is.
+  @places : Hash(Int64, Int32) = {} of Int64 => Int32
+  # The reasoning to send back: DeepSeek refuses a turn with tools that lost it.
+  @reasoning : String::Builder = String::Builder.new
+  @details : Array(Hash(String, Any)) = [] of Hash(String, Any)
+  # Where a model says that it will not answer in the schema it was given.
+  @refusal : String::Builder = String::Builder.new
   @usage : Usage = Usage.new
   @stop : String = ""
 
@@ -116,11 +132,16 @@ class OpenAIReply < Reply
     if problem = Model.error(choice["error"]?)
       return problem
     end
-    piece = text_at(choice, "delta", "content") || ""
+    # Mistral writes text and thinking as parts of a list.
+    parts = list_at(choice, "delta", "content").map { |part| text_at(part, "text") || "" }
+    piece = text_at(choice, "delta", "content") || parts.join
     unless piece.empty?
       @text << piece
       on_text.call(piece)
     end
+    @refusal << (text_at(choice, "delta", "refusal") || "")
+    @reasoning << (text_at(choice, "delta", "reasoning_content") || "")
+    list_at(choice, "delta", "reasoning_details").each { |detail| recall(detail) }
     list_at(choice, "delta", "tool_calls").each { |call| grow(call) }
     @stop = text_at(choice, "finish_reason") || @stop
     nil
@@ -128,13 +149,38 @@ class OpenAIReply < Reply
 
   private def grow(piece : Any) : Nil
     index = int_at(piece, "index") || 0_i64
-    # The index is the server's word: one far off the end is not a call to make room for.
-    return if index < 0 || index > @open.size
-    @open << OpenCall.new if index == @open.size
-    call = @open[index.to_i32]
-    call.id = text_at(piece, "id") || call.id
+    id = text_at(piece, "id") || ""
+    place = @places[index]?
+    # Gemini gives calls that belong together one index and an id each.
+    if place.nil? || !(id.empty? || @open[place].id.empty? || @open[place].id == id)
+      place = @open.size
+      @places[index] = place
+      @open << OpenCall.new
+    end
+    call = @open[place]
+    call.id = id unless id.empty?
     call.name = text_at(piece, "function", "name") || call.name
     call.text << (text_at(piece, "function", "arguments") || "")
+    (piece.as_h? || {} of String => Any).each do |name, value|
+      call.fields[name] = value unless ["index", "id", "type", "function"].includes?(name)
+    end
+  end
+
+  # OpenRouter's reasoning comes in pieces too: those of one type and index are one detail.
+  private def recall(piece : Any) : Nil
+    fields = piece.as_h?
+    return if fields.nil?
+    last = @details[@details.size - 1]?
+    if last.nil? || last["type"]? != fields["type"]? || last["index"]? != fields["index"]?
+      @details << fields.dup
+      return
+    end
+    all = Any.new(last)
+    fields.each do |name, value|
+      next if value.raw.nil?
+      before = ["text", "summary", "data"].includes?(name) ? text_at(all, name) : nil
+      last[name] = before ? Any.new(before + (value.as_s? || "")) : value
+    end
   end
 
   private def count(usage : Any?) : Nil
@@ -156,14 +202,19 @@ class OpenAIReply < Reply
            else
              return ModelError.new(@stop, "the reply ended with '#{@stop}'")
            end
+    refusal = @refusal.to_s
+    return ModelError.new("refusal", refusal) unless refusal.empty?
     text = @text.to_s
     fields = {"role" => Any.new("assistant"), "content" => text.empty? ? Any.new(nil) : Any.new(text)}
+    reasoning = @reasoning.to_s
+    fields["reasoning_content"] = Any.new(reasoning) unless reasoning.empty?
+    fields["reasoning_details"] = Any.new(@details.map { |detail| Any.new(detail) }) unless @details.empty?
     calls = @open.map { |call| ToolCall.new(call.id, call.name, call.text.to_s) }
     unless calls.empty?
-      fields["tool_calls"] = Any.new(calls.map { |call|
+      fields["tool_calls"] = Any.new(calls.map_with_index { |call, index|
         Any.new({"id" => Any.new(call.id), "type" => Any.new("function"), "function" => Any.new({
           "name" => Any.new(call.name), "arguments" => Any.new(call.text.empty? ? "{}" : call.text),
-        })})
+        })}.merge(@open[index].fields))
       })
     end
     Turn.new(Any.new(fields), text, calls, stop, @usage)

@@ -3,6 +3,7 @@
 module iygent/tools
 
 import std/json::{JSON, Any}
+import iygent/shapes::{Reader}
 
 # Why a tool could not do what it was asked. The model reads the message and may try again.
 pub struct ToolError
@@ -50,131 +51,11 @@ pub class Tool
 
   # What `derive tool` makes: *call* reads its fields from the reader and is answered only when it
   # found nothing wrong.
-  def self.derived(name : String, description : String, schema : String, call : Proc(ArgReader, String | ToolOutput | ToolError)) : Tool
-    new(name, description, schema, ->(args : Any) : String | ToolOutput | ToolError { call.call(ArgReader.new(args)) })
+  def self.derived(name : String, description : String, schema : String, call : Proc(Reader, String | ToolOutput | ToolError)) : Tool
+    new(name, description, schema, ->(args : Any) : String | ToolOutput | ToolError { call.call(Reader.new(args, "the arguments")) })
   end
 
   def run(args : Any) : String | ToolOutput | ToolError
     @run.call(args)
-  end
-end
-
-# Reads a tool's fields out of the model's arguments and keeps the first problem it meets.
-pub class ArgReader
-  getter error : String?
-  @fields : Hash(String, Any)
-
-  def initialize(args : Any)
-    @fields = {} of String => Any
-    if fields = args.as_h?
-      @fields = fields
-    else
-      @error = "the arguments must be a JSON object, not #{args.kind}"
-    end
-  end
-
-  # The field's value; nil when it is absent or null, which is an error unless *optional*.
-  def field(name : String, optional : Bool) : Any?
-    value = @fields[name]?
-    return value if value && !value.raw.nil?
-    fail("missing required field '#{name}'") unless optional
-    nil
-  end
-
-  def fail(message : String) : Nil
-    @error = message if @error.nil?
-  end
-
-  def wrong(name : String, wanted : String, value : Any) : Nil
-    fail("field '#{name}' must be #{wanted}, not #{value.kind}")
-  end
-
-  def string(name : String, optional : Bool) : String?
-    value = field(name, optional)
-    return nil if value.nil?
-    read = value.as_s?
-    wrong(name, "a string", value) if read.nil?
-    read
-  end
-
-  def bool(name : String, optional : Bool) : Bool?
-    value = field(name, optional)
-    return nil if value.nil?
-    read = value.as_bool?
-    wrong(name, "a boolean", value) if read.nil?
-    read
-  end
-
-  def int64(name : String, optional : Bool) : Int64?
-    value = field(name, optional)
-    return nil if value.nil?
-    read = value.as_i64?
-    wrong(name, "an integer", value) if read.nil?
-    read
-  end
-
-  def int32(name : String, optional : Bool) : Int32?
-    value = field(name, optional)
-    return nil if value.nil?
-    read = value.as_i?
-    wrong(name, "a 32-bit integer", value) if read.nil?
-    read
-  end
-
-  def float64(name : String, optional : Bool) : Float64?
-    value = field(name, optional)
-    return nil if value.nil?
-    if whole = value.as_i64?
-      return whole.to_f64
-    end
-    read = value.as_f?
-    wrong(name, "a number", value) if read.nil?
-    read
-  end
-
-  def strings(name : String, optional : Bool) : Array(String)?
-    value = field(name, optional)
-    return nil if value.nil?
-    items = value.as_a?
-    if items.nil?
-      wrong(name, "an array of strings", value)
-      return nil
-    end
-    read = [] of String
-    items.each do |item|
-      text = item.as_s?
-      if text.nil?
-        wrong(name, "an array of strings", item)
-        return nil
-      end
-      read << text
-    end
-    read
-  end
-end
-
-# Writes the JSON Schema of an arguments object, a field at a time.
-pub class Schema
-  @properties : Hash(String, Any) = {} of String => Any
-  @required : Array(Any) = [] of Any
-
-  def initialize
-  end
-
-  def field(name : String, type : String, optional : Bool, description : String = "") : Nil
-    property = {"type" => Any.new(type == "strings" ? "array" : type)}
-    property["items"] = Any.new({"type" => Any.new("string")}) if type == "strings"
-    property["description"] = Any.new(description) unless description.empty?
-    @properties[name] = Any.new(property)
-    @required << Any.new(name) unless optional
-  end
-
-  def to_s : String
-    Any.new({
-      "type"                 => Any.new("object"),
-      "properties"           => Any.new(@properties),
-      "required"             => Any.new(@required),
-      "additionalProperties" => Any.new(false),
-    }).to_json
   end
 end
