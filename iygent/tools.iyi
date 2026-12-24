@@ -40,12 +40,14 @@ pub struct Media
   end
 end
 
-# What a tool answers when text is not enough.
+# What a tool answers when text is not enough. *last* ends the run with *text* as its answer: the
+# model is not asked again.
 pub struct ToolOutput
   getter text : String
   getter images : Array(Media)
+  getter last : Bool
 
-  def initialize(@text : String, @images : Array(Media))
+  def initialize(@text : String, @images : Array(Media) = [] of Media, @last : Bool = false)
   end
 end
 

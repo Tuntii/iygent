@@ -30,8 +30,10 @@ pub struct ToolResult
   getter text : String
   getter failed : Bool
   getter images : Array(Media)
+  # Whether the run ends with this text.
+  getter last : Bool
 
-  def initialize(@id : String, @text : String, @failed : Bool, @images : Array(Media) = [] of Media)
+  def initialize(@id : String, @text : String, @failed : Bool, @images : Array(Media) = [] of Media, @last : Bool = false)
   end
 end
 
@@ -138,7 +140,8 @@ end
 
 # A turn that gave no usable reply. *kind* is the provider's own word (`rate_limit_error`,
 # `insufficient_quota`) or one of ours: `no_key`, `network`, `cancelled`, `bad_response`,
-# `max_tokens`, `refusal`, `max_steps`. *status* is the HTTP status, 0 when there was none.
+# `max_tokens`, `refusal`, `max_steps`, `held`, `bad_answer`, `no_provider`, `store`, `nothing`.
+# *status* is the HTTP status, 0 when there was none.
 pub struct ModelError
   getter kind : String
   getter message : String
@@ -238,6 +241,11 @@ pub abstract class Model
   abstract def auth(key : String) : Hash(String, String)
   abstract def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
   abstract def reply : Reply
+
+  # A conversation of this provider's to go on with under other instructions or tools.
+  def unbind(messages : Array(Any)) : Array(Any)
+    messages
+  end
 
   # The fields that hold the reply to a JSON Schema; nil when the server has none, and the schema
   # then goes into the instructions.

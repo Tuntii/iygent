@@ -117,6 +117,15 @@ pub class Claude < Model
     fields
   end
 
+  # Thinking is signed for the instructions and tools it was made under, and refused with others.
+  def unbind(messages : Array(Any)) : Array(Any)
+    messages.compact_map do |message|
+      blocks = list_at(message, "content").reject { |block| (text_at(block, "type") || "").ends_with?("thinking") }
+      next message if blocks.size == list_at(message, "content").size
+      blocks.empty? ? nil : Any.new(message.as_h.merge({"content" => Any.new(blocks)}))
+    end
+  end
+
   def shaped(schema : Any) : Hash(String, Any)?
     format = {"type" => Any.new("json_schema"), "schema" => schema}
     {"output_config" => Any.new({"format" => Any.new(format)})}

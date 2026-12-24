@@ -4,16 +4,34 @@
 #     answer = agent.run("Will it rain in Ankara?") { |text| print text }
 #
 # `run` lets the model call tools until it is done and answers its last text. The conversation is
-# kept, so the next `run` goes on from there. Agents work together in two ways: side by side, each
-# in a task of `group`, or one as another's tool (`as_tool`).
+# kept, so the next `run` goes on from there, and `thread` keeps it for the next program too. Agents
+# work together side by side, each in a task of `group`, or one as another's tool (`as_tool`).
 
 module iygent/agents
 
+import std/digest::{SHA256}
 import std/json::{JSON, Any}
-import iygent/read::{text_at}
-import iygent/models::{Model, ModelError, Stop, ToolCall, ToolResult, Turn, Usage}
+import std/time::{Time}
+import iygent/models::{Message, Model, ModelError, Stop, ToolCall, ToolResult, Turn, Usage}
+import iygent/read::{int_at, list_at, text_at, value_at}
 import iygent/shapes::{Reader, object_in}
+import iygent/stores::{Store, StoreError}
 import iygent/tools::{Media, Tool, ToolError, ToolOutput}
+
+SUMMARY = "Write down everything needed to go on with this conversation once all of the above is gone: what was asked and decided, what was done and found out, names, numbers and paths word for word, and what is still open. Do not call a tool. Answer with that summary alone."
+
+# Something an agent did: a "turn" of its model, or a "tool" it ran. *name* is the model's or the
+# tool's, *usage* what the turn cost, and *error* why it failed.
+pub struct Event
+  getter kind : String
+  getter name : String
+  getter ms : Int32
+  getter usage : Usage
+  getter error : String?
+
+  def initialize(@kind : String, @name : String, @ms : Int32, @usage : Usage, @error : String?)
+  end
+end
 
 pub class Agent
   getter model : Model
@@ -27,8 +45,19 @@ pub class Agent
   # Asked before each tool call, one at a time; a text is the reason not to run it, and the model
   # reads that. nil runs it.
   property guard : Proc(ToolCall, String?)? = nil
+  # Picks the calls that wait for somebody outside: the run ends with an error of kind `held` before
+  # any call of that turn, and `resume` goes on.
+  property hold : Proc(ToolCall, Bool)? = nil
+  # Told what happens as it happens, for a log or a progress line.
+  property trace : Proc(Event, Nil)? = nil
+  # Past this many tokens the conversation is replaced by the model's own summary of it.
+  property compact_at : Int32? = nil
+  @store : Store? = nil
+  @thread : String = ""
   # Where the last prompt is in `messages`.
   @prompted : Int32 = 0
+  # Tokens in the conversation when the model last answered.
+  @size : Int64 = 0_i64
 
   def initialize(@model : Model, @system : String = "", @tools : Array(Tool) = [] of Tool)
   end
@@ -40,6 +69,7 @@ pub class Agent
 
   # The block gets the text as the model writes it.
   def run(prompt : String, files : Array(Media) = [] of Media, &block : String -> Nil) : String | ModelError
+    shorten
     say(prompt, files)
     advance(block)
   end
@@ -49,6 +79,7 @@ pub class Agent
   # then of kind `bad_answer`.
   def ask(prompt : String, type : T.class, files : Array(Media) = [] of Media) : T | ModelError forall T
     problem = ""
+    shorten
     say(prompt, files)
     3.times do
       say("That answer does not fit: #{problem}. Answer again with the whole JSON object and nothing else.") unless problem.empty?
@@ -66,33 +97,71 @@ pub class Agent
     ModelError.new("bad_answer", problem.empty? ? "the model could not keep to the schema" : problem)
   end
 
-  private def say(prompt : String, files : Array(Media) = [] of Media) : Nil
-    @prompted = @messages.size
-    @messages << @model.user(prompt, files)
+  # Goes on with a run that did not finish: after `max_steps`, after an error, or where the last
+  # program stopped. Calls that `hold` picks go on waiting. A finished run answers its text again.
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }) : String | ModelError
+    go_on(on_text, nil)
   end
 
-  # Lets the model take turns until it is done.
-  private def advance(on_text : Proc(String, Nil), schema : Any? = nil) : String | ModelError
-    @max_steps.times do
-      turn = @model.turn(@system, @messages, @tools, on_text, schema)
-      if turn.is_a?(ModelError)
-        # A refused prompt left in the conversation would be refused again with every later one.
-        @messages = @messages[0, @prompted] if turn.kind == "refusal"
-        return turn
-      end
-      @usage.add(turn.usage)
-      @messages << turn.message
-      case turn.stop
-      in Stop::Done   then return turn.text
-      in Stop::Tools  then @model.results(call(turn.calls)).each { |message| @messages << message }
-      in Stop::Paused then nil
+  # The same, with the block asked about each call in `pending`: nil runs it, and a text is the
+  # reason not to.
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }, &block : ToolCall -> String?) : String | ModelError
+    go_on(on_text, block)
+  end
+
+  # The calls that wait for `resume`; all that nobody answered when there is no `hold`.
+  def pending : Array(ToolCall)
+    hold = @hold
+    hold.nil? ? waiting : waiting.select { |call| hold.call(call) }
+  end
+
+  # Keeps the conversation in *store* under *id*, saved after every step, and goes on with the one
+  # that is there: `agent = Agent.new(...).thread("user-42", FileStore.new("threads")).or_panic`.
+  # Under other instructions or tools Claude's old thinking is left out, and a conversation that
+  # another provider had is translated.
+  def thread(id : String, store : Store) : Agent | StoreError
+    text = store.get(id)!
+    @store = store
+    @thread = id
+    return self if text.nil?
+    kept = JSON.parse?(text)
+    return StoreError.new("what is kept under '#{id}' is not a conversation") if value_at(kept, "messages").nil?
+    messages = list_at(kept, "messages")
+    if text_at(kept, "path") != @model.path
+      messages = @model.adopt(messages)
+    elsif text_at(kept, "bound") != bound
+      messages = @model.unbind(messages)
+    end
+    @messages = messages
+    @prompted = messages.size
+    @size = int_at(kept, "size") || 0_i64
+    self
+  end
+
+  # Answers each prompt in a conversation of its own, *at_once* of them at the same time, in the
+  # order of the prompts. Tokens count in `usage` here.
+  def batch(prompts : Array(String), at_once : Int32 = 4) : Array(String | ModelError)
+    answers = prompts.map { |prompt| ModelError.new("cancelled", "cancelled").as(String | ModelError) }
+    started = 0
+    group do |g|
+      at_once.times do
+        g.spawn do
+          while started < prompts.size
+            index = started
+            started = started + 1
+            worker = fresh
+            answers[index] = worker.run(prompts[index])
+            @usage.add(worker.usage)
+          end
+        end
       end
     end
-    ModelError.new("max_steps", "no answer after #{@max_steps} turns")
+    answers
   end
 
   # This agent as a tool of another: each call is a new conversation with the same model,
   # instructions, tools and guard, so calls may run at the same time. Tokens count in `usage` here.
+  # A call that `hold` picks fails, since nobody can be asked about it.
   def as_tool(name : String, description : String) : Tool
     schema = %({"type":"object","properties":{"task":{"type":"string","description":"What to do, with everything needed to do it: the agent sees nothing else."}},"required":["task"],"additionalProperties":false})
     Tool.new(name, description, schema, ->(args : Any) : String | ToolError {
@@ -100,9 +169,7 @@ pub class Agent
       if task.nil?
         ToolError.new("missing required field 'task'")
       else
-        worker = Agent.new(@model, @system, @tools)
-        worker.max_steps = @max_steps
-        worker.guard = @guard
+        worker = fresh
         answer = worker.run(task)
         @usage.add(worker.usage)
         case answer
@@ -113,17 +180,139 @@ pub class Agent
     })
   end
 
+  # This agent with nothing said yet.
+  private def fresh : Agent
+    worker = Agent.new(@model, @system, @tools)
+    worker.max_steps = @max_steps
+    worker.guard = @guard
+    worker.hold = @hold
+    worker.trace = @trace
+    worker.compact_at = @compact_at
+    worker
+  end
+
+  private def say(prompt : String, files : Array(Media) = [] of Media) : Nil
+    # Every call needs an answer, or the provider refuses the conversation from then on.
+    left = waiting.map { |call| ToolResult.new(call.id, "not run: the user went on without it", true) }
+    @messages.concat(@model.results(left)) unless left.empty?
+    @prompted = @messages.size
+    @messages << @model.user(prompt, files)
+  end
+
+  # The calls of the last message that nothing answered.
+  private def waiting : Array(ToolCall)
+    last = @messages[@messages.size - 1]?
+    last.nil? ? [] of ToolCall : Message.read(last).calls
+  end
+
+  private def go_on(on_text : Proc(String, Nil), decide : Proc(ToolCall, String?)?) : String | ModelError
+    last = @messages[@messages.size - 1]?
+    return ModelError.new("nothing", "there is no run to go on with") if last.nil?
+    said = Message.read(last)
+    return said.text if said.role == "assistant" && said.calls.empty?
+    advance(on_text, nil, decide)
+  end
+
+  # Lets the model take turns until it is done, starting with the calls that wait. *decide* is asked
+  # about those that `hold` picks.
+  private def advance(on_text : Proc(String, Nil), schema : Any? = nil, decide : Proc(ToolCall, String?)? = nil) : String | ModelError
+    save!
+    calls = waiting
+    @max_steps.times do
+      unless calls.empty?
+        held = pending
+        unless @hold.nil? || held.empty? || decide
+          return ModelError.new("held", "waiting for a decision on #{held.map(&.name).join(", ")}")
+        end
+        results = call(calls, held, decide)
+        decide = nil
+        @messages.concat(@model.results(results))
+        save!
+        last = results.find(&.last)
+        return last.text if last
+        shorten("Go on from there.")
+      end
+      turn = take_turn(@messages, on_text, schema)
+      if turn.is_a?(ModelError)
+        # A refused prompt left in the conversation would be refused again with every later one.
+        if turn.kind == "refusal"
+          @messages = @messages[0, @prompted]
+          save!
+        end
+        return turn
+      end
+      @messages << turn.message
+      @size = turn.usage.input + turn.usage.output
+      save!
+      return turn.text if turn.stop == Stop::Done
+      calls = turn.calls
+    end
+    ModelError.new("max_steps", "no answer after #{@max_steps} turns")
+  end
+
+  private def take_turn(messages : Array(Any), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
+    start = Time.monotonic
+    turn = @model.turn(@system, messages, @tools, on_text, schema)
+    if turn.is_a?(ModelError)
+      tell("turn", @model.model, start, Usage.new, "#{turn.kind}: #{turn.message}")
+    else
+      @usage.add(turn.usage)
+      tell("turn", @model.model, start, turn.usage, nil)
+    end
+    turn
+  end
+
+  private def tell(kind : String, name : String, start : Time::Span, usage : Usage, error : String?) : Nil
+    trace = @trace
+    trace.call(Event.new(kind, name, (Time.monotonic - start).total_milliseconds.to_i32, usage, error)) if trace
+  end
+
+  # Replaces a conversation past `compact_at` by a summary, and says *then* after it. Without a
+  # summary the conversation stays as it is. The request only adds to the conversation, so the
+  # provider reads the rest from its cache.
+  private def shorten(then_say : String = "") : Nil
+    limit = @compact_at
+    return if limit.nil? || @size <= limit || !waiting.empty?
+    request = @model.user(SUMMARY)
+    turn = take_turn(@messages + [request], ->(text : String) : Nil { nil })
+    return if turn.is_a?(ModelError) || !turn.calls.empty? || turn.text.empty?
+    # Not the turn's own message: its thinking belongs to the conversation that is now gone.
+    @messages = [request, @model.assistant(turn.text, [] of ToolCall)]
+    @size = 0_i64
+    say(then_say) unless then_say.empty?
+  end
+
+  # A run that cannot be saved stops: going on would lose what it did.
+  private def save : ModelError?
+    store = @store
+    return nil if store.nil?
+    failed = store.put(@thread, Any.new({
+      "path"     => Any.new(@model.path),
+      "bound"    => Any.new(bound),
+      "size"     => Any.new(@size),
+      "messages" => Any.new(@messages),
+    }).to_json)
+    failed.nil? ? nil : ModelError.new("store", failed.message)
+  end
+
+  # What Claude's thinking is bound to: the instructions and the tools, as they are sent.
+  private def bound : String
+    tools = @tools.map { |tool| [tool.name, tool.description, tool.schema.to_json] }
+    SHA256.hexdigest([@system, JSON.to_json(tools), @model.extra["system"]?.to_s, @model.extra["tools"]?.to_s].join("\n"))
+  end
+
   # Runs a turn's calls at the same time and answers them in the order they were asked for.
   # Every call gets an answer, or the provider refuses the conversation from then on.
-  private def call(calls : Array(ToolCall)) : Array(ToolResult)
+  private def call(calls : Array(ToolCall), held : Array(ToolCall), decide : Proc(ToolCall, String?)?) : Array(ToolResult)
     refusals = calls.map do |call|
+      decided = decide && held.any? { |one| one.id == call.id } ? decide.call(call) : nil
       guard = @guard
-      guard.nil? ? nil : guard.call(call)
+      decided || (guard.nil? ? nil : guard.call(call))
     end
     group do |g|
       tasks = calls.map_with_index do |call, index|
         refusal = refusals[index]
-        g.spawn { refusal ? ToolResult.new(call.id, refusal, true) : finish(call) }
+        g.spawn { finish(call, refusal) }
       end
       tasks.map { |task| task.value.or_panic }
     end
@@ -131,14 +320,17 @@ pub class Agent
 
   # Runs one call in a group of its own: an error or a crash that reached the turn's group would
   # cancel the calls beside it.
-  private def finish(call : ToolCall) : ToolResult
-    value = group { |g| g.spawn { perform(call) }.value }
-    case value
-    in String     then ToolResult.new(call.id, value, false)
-    in ToolOutput then ToolResult.new(call.id, value.text, false, value.images)
-    in ToolError  then ToolResult.new(call.id, value.message, true)
-    in Panicked   then ToolResult.new(call.id, "the tool crashed: #{value.text}", true)
-    end
+  private def finish(call : ToolCall, refusal : String?) : ToolResult
+    start = Time.monotonic
+    value = refusal ? ToolError.new(refusal) : group { |g| g.spawn { perform(call) }.value }
+    result = case value
+             in String     then ToolResult.new(call.id, value, false)
+             in ToolOutput then ToolResult.new(call.id, value.text, false, value.images, value.last)
+             in ToolError  then ToolResult.new(call.id, value.message, true)
+             in Panicked   then ToolResult.new(call.id, "the tool crashed: #{value.text}", true)
+             end
+    tell("tool", call.name, start, Usage.new, result.failed ? result.text : nil)
+    result
   end
 
   private def perform(call : ToolCall) : String | ToolOutput | ToolError

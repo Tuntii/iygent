@@ -17,7 +17,7 @@ pub class Fallback < Model
 
   def initialize(@models : Array(Model))
     raise "a Fallback needs at least one model" if @models.empty?
-    super(@models[0].model, @models[0].base_url, nil, "{}", {} of String => String)
+    super(@models[0].model, @models[0].base_url, nil, Any.new(@models[0].extra).to_json, {} of String => String)
   end
 
   def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
@@ -53,6 +53,10 @@ pub class Fallback < Model
 
   def results(results : Array(ToolResult)) : Array(Any)
     @models[0].results(results)
+  end
+
+  def unbind(messages : Array(Any)) : Array(Any)
+    @models[0].unbind(messages)
   end
 
   def path : String
