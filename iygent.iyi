@@ -25,6 +25,7 @@ module iygent
 
 pub import iygent/shapes
 pub import iygent/stores
+pub import iygent/teams
 pub import iygent/tools
 pub import iygent/models
 pub import iygent/anthropic
@@ -33,6 +34,7 @@ pub import iygent/agents
 pub import iygent/mcp
 pub import iygent/providers
 pub import iygent/fallbacks
+pub import iygent/graphs
 
 pub alias Agent = ::Iygent::Agents::Agent
 pub alias Claude = ::Iygent::Anthropic::Claude
@@ -41,12 +43,16 @@ pub alias Model = ::Iygent::Models::Model
 pub alias ModelError = ::Iygent::Models::ModelError
 pub alias ToolCall = ::Iygent::Models::ToolCall
 pub alias Usage = ::Iygent::Models::Usage
+pub alias Team = ::Iygent::Teams::Team
 pub alias Store = ::Iygent::Stores::Store
 pub alias StoreError = ::Iygent::Stores::StoreError
 pub alias FileStore = ::Iygent::Stores::FileStore
 pub alias MemoryStore = ::Iygent::Stores::MemoryStore
 pub alias Event = ::Iygent::Agents::Event
 pub alias Fallback = ::Iygent::Fallbacks::Fallback
+pub alias Graph = ::Iygent::Graphs::Graph
+pub alias GraphError = ::Iygent::Graphs::GraphError
+pub alias Pause = ::Iygent::Graphs::Pause
 pub alias Media = ::Iygent::Tools::Media
 pub alias Image = ::Iygent::Tools::Media
 pub alias Message = ::Iygent::Models::Message

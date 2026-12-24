@@ -1,0 +1,195 @@
+# Work laid out in named steps that share one state: in a row, side by side, back again, and across
+# two programs when a person has to answer in between.
+#
+#     graph = Graph(Essay).new
+#     graph.step("draft", ->(essay : Essay) : ModelError? { essay.text = writer.run(essay.topic)!; nil }, to: "check")
+#     graph.step("check", ->(essay : Essay) : String? { essay.text.size > 2000 ? "draft" : nil })
+#     result = graph.run(Essay.new("tea"))
+#
+# A chain without loops, pauses or a saved state needs no graph: `!` between two calls is enough.
+
+module iygent/graphs
+
+import std/json::{JSON, Any}
+import std/time::{Time}
+import iygent/agents::{Event}
+import iygent/models::{Usage}
+import iygent/read::{list_at, text_at, value_at}
+import iygent/stores::{Store, StoreError}
+
+pub struct GraphError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for GraphError
+end
+
+# A step's question to somebody outside: the run stops with it, and `resume` brings the answer.
+pub struct Pause
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for Pause
+end
+
+struct Step(S)
+  getter run : Proc(S, String?, String | Array(String) | Error | Nil)
+  getter to : Array(String)
+
+  def initialize(@run : Proc(S, String?, String | Array(String) | Error | Nil), @to : Array(String))
+  end
+end
+
+# *S* is a class of yours that the steps read and change.
+pub class Graph(S)
+  # Rounds one `run` or `resume` may take before it gives up.
+  property max_rounds : Int32 = 100
+  # Told about each step as it ends, for a log or a progress line.
+  property trace : Proc(Event, Nil)? = nil
+  @steps : Hash(String, Step(S)) = {} of String => Step(S)
+
+  def initialize
+  end
+
+  # Adds a step; a run starts at the first one. *run* answers nil to go on to *to*, one name or
+  # several to go there instead, or an error to stop. Several steps run at the same time, and what
+  # follows them starts when all are done, once however many lead there.
+  def step(name : String, run : Proc(S, R), to : String | Array(String) = [] of String) : Nil forall R
+    step(name, ->(state : S, answer : String?) : String | Array(String) | Error | Nil { run.call(state) }, to)
+  end
+
+  # A step that may answer a `Pause`: it runs again from its start with what `resume` was given,
+  # and with nil the first time.
+  def step(name : String, run : Proc(S, String?, R), to : String | Array(String) = [] of String) : Nil forall R
+    {% if S < ::Struct %}
+      {% raise "a Graph's state is a class: every step would change a copy of a struct" %}
+    {% end %}
+    call = ->(state : S, answer : String?) : String | Array(String) | Error | Nil { run.call(state, answer) }
+    @steps[name] = Step(S).new(call, to.is_a?(String) ? [to] : to)
+  end
+
+  # Runs until no step is left and answers the state.
+  def run(state : S) : S | Error
+    go(state, start, [] of String, nil, nil, nil)
+  end
+
+  # Keeps the run in *store* under *id* after every round, for `resume`; another run there is
+  # replaced. *S* needs `derive serializable`.
+  def run(state : S, id : String, store : Store) : S | Error
+    go(state, start, [] of String, nil, nil, keeper(state, id, store))
+  end
+
+  # Goes on with a run that paused, failed, or was cut off with its program. The steps that did not
+  # end run again; what they had changed in the state is still changed. *answer* goes to the step
+  # that asked. A finished run answers its state.
+  def resume(id : String, store : Store, answer : String? = nil) : S | Error
+    text = store.get(id)!
+    return GraphError.new("there is no run '#{id}'") if text.nil?
+    kept = JSON.parse?(text)
+    inside = value_at(kept, "state")
+    return GraphError.new("what is kept under '#{id}' is not a run") if inside.nil?
+    # Reading panics when the type has changed since, which a task turns into a value.
+    state = group { |g| g.spawn { S.from_json(inside.to_json) }.value }
+    return GraphError.new("the state of '#{id}' cannot be read: #{state.text}") if state.is_a?(Panicked)
+    go(state, names(kept, "now"), names(kept, "later"), text_at(kept, "asked"), answer, keeper(state, id, store))
+  end
+
+  private def start : Array(String)
+    @steps.keys[0, 1]
+  end
+
+  private def names(kept : Any?, field : String) : Array(String)
+    list_at(kept, field).map { |name| name.as_s? || "" }
+  end
+
+  private def keeper(state : S, id : String, store : Store) : Proc(Array(String), Array(String), String?, StoreError?)
+    {% unless S < ::Std::Json::ToJSON %}
+      {% raise "#{S} needs `derive serializable`, so that a run can be kept" %}
+    {% end %}
+    ->(now : Array(String), later : Array(String), asked : String?) : StoreError? {
+      store.put(id, %({"state":#{JSON.to_json(state)},"now":#{JSON.to_json(now)},"later":#{JSON.to_json(later)},"asked":#{JSON.to_json(asked)}}))
+    }
+  end
+
+  # *now* are the steps of this round, *later* what the ended steps of a stopped round lead to.
+  private def go(state : S, now : Array(String), later : Array(String), asked : String?, answer : String?, keep : Proc(Array(String), Array(String), String?, StoreError?)?) : S | Error
+    return GraphError.new("the graph has no steps") if @steps.empty?
+    @steps.each do |name, step|
+      if problem = lost(name, step.to)
+        return problem
+      end
+    end
+    rounds = 0
+    while true
+      keep.call(now, later, asked)! if keep
+      return state if now.empty?
+      return GraphError.new("not done after #{@max_rounds} rounds") if rounds == @max_rounds
+      rounds = rounds + 1
+      values = round(state, now, asked, answer)
+      asked = nil
+      answer = nil
+      left = [] of String
+      stop : Error? = nil
+      now.each_with_index do |name, index|
+        value = values[index]
+        value = value.nil? ? @steps[name].to : (value.is_a?(String) ? [value] : value)
+        value = lost(name, value) || value if value.is_a?(Array(String))
+        value = GraphError.new("step '#{name}' asks \"#{value.message}\", and a run without an id and a store cannot wait") if value.is_a?(Pause) && keep.nil?
+        case value
+        in Array(String) then later.concat(value)
+        in Error
+          left << name
+          # A failure comes before a question, and the first of each before the others.
+          if stop.nil? || (stop.is_a?(Pause) && !value.is_a?(Pause))
+            stop = value
+            asked = value.is_a?(Pause) ? name : nil
+          end
+        end
+      end
+      if problem = stop
+        keep.call(left, later, asked)! if keep
+        return problem
+      end
+      now = later.uniq
+      later = [] of String
+    end
+  end
+
+  # An error when *name* leads to a step that does not exist.
+  private def lost(name : String, to : Array(String)) : GraphError?
+    missing = to.find { |one| @steps[one]?.nil? }
+    missing.nil? ? nil : GraphError.new("step '#{name}' goes on to '#{missing}', and the steps are #{@steps.keys.join(", ")}")
+  end
+
+  # What each of *now* answered. Every step has a group of its own: an error or a crash that
+  # reached the round's would cancel the steps beside it.
+  private def round(state : S, now : Array(String), asked : String?, answer : String?) : Array(String | Array(String) | Error | Nil)
+    values = now.map { |name| nil.as(String | Array(String) | Error | Nil) }
+    group do |g|
+      now.each_with_index do |name, index|
+        g.spawn do
+          values[index] = perform(name, state, name == asked ? answer : nil)
+          nil
+        end
+      end
+    end
+    values
+  end
+
+  private def perform(name : String, state : S, answer : String?) : String | Array(String) | Error | Nil
+    begun = Time.monotonic
+    step = @steps[name]?
+    return GraphError.new("the graph has no step '#{name}' any more") if step.nil?
+    value = group { |g| g.spawn { step.run.call(state, answer) }.value }
+    value = GraphError.new("step '#{name}' crashed: #{value.text}") if value.is_a?(Panicked)
+    trace = @trace
+    trace.call(Event.new("step", name, (Time.monotonic - begun).total_milliseconds.to_i32, Usage.new, value.is_a?(Error) ? value.message : nil)) if trace
+    value
+  end
+end

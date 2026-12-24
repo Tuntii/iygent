@@ -62,6 +62,12 @@ pub class Agent
   def initialize(@model : Model, @system : String = "", @tools : Array(Tool) = [] of Tool)
   end
 
+  # Other tools from now on. Claude's thinking so far is left out: it is bound to the ones it had.
+  def tools=(tools : Array(Tool)) : Nil
+    @tools = tools
+    @messages = @model.unbind(@messages)
+  end
+
   # Pictures and PDFs in *files* go along with the prompt.
   def run(prompt : String, files : Array(Media) = [] of Media) : String | ModelError
     run(prompt, files) { |text| nil }

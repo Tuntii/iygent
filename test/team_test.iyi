@@ -1,0 +1,112 @@
+# One conversation that the agents of a team take over from each other.
+
+module test/team_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, MemoryStore, ModelError, OpenAI, Team, Tool, ToolCall}
+import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
+
+def show(answer : String | ModelError) : String
+  answer.is_a?(ModelError) ? answer.kind : answer
+end
+
+def gpt(fake : Fake) : OpenAI
+  model = OpenAI.new("m", key: "k", base_url: fake.url)
+  model.retries = 0
+  model
+end
+
+refunds = [] of String
+refund = Tool.new("refund", "Refunds an order", %({"type":"object","properties":{"order":{"type":"string"}}}), ->(args : Any) : String {
+  refunds << args["order"].as_s
+  "refunded"
+})
+
+# A team as a program would set it up; twice, for the same one in the next program.
+def desk(fake : Fake, tools : Array(Tool)) : Team
+  team = Team.new
+  team.add("front", Agent.new(gpt(fake), "You greet."), "finds out what it is about")
+  team.add("billing", Agent.new(gpt(fake), "You do invoices.", tools), "invoices and refunds")
+  team
+end
+
+def names(body : Any) : Array(String)
+  body["tools"].as_a.map { |tool| tool["function"]["name"].as_s }
+end
+
+store = MemoryStore.new
+tools = [refund]
+with_fake([asks("transfer_to_billing", ["{}"]), asks("refund", [%({"order":"42"})]), said("Refunded."), said("Any time."), said("Bye.")]) do |fake|
+  team = desk(fake, tools)
+  heard = [] of String
+  assert_eq show(team.run("Money back for order 42!") { |text| heard << text }), "Refunded.", "the answer of the one who took over"
+  assert_eq heard, ["Refunded."], "as it is written"
+  assert_eq refunds, ["42"], "with its own tools"
+  assert_eq [names(fake.bodies[0]), names(fake.bodies[1])], [["transfer_to_billing"], ["refund", "transfer_to_front"]], "a way to every other member"
+  assert_eq tools.size, 1, "the list it was made with is left alone"
+  assert_eq fake.bodies[1]["messages"].to_json, %([{"role":"system","content":"You do invoices."},{"role":"user","content":"Money back for order 42!"},{"role":"assistant","content":null,"tool_calls":[{"id":"0","type":"function","function":{"name":"transfer_to_billing","arguments":"{}"}}]},{"role":"tool","tool_call_id":"0","content":"billing goes on from here"}]), "sees all that was said"
+  assert_eq team.active, "billing", "its turn from now on"
+  assert_eq show(team.run("Thanks!")), "Any time.", "answers the next prompt too"
+  assert_eq fake.bodies[3]["messages"].size, 8, "in the same conversation"
+end
+
+# Kept for the next program, whose turn it is as well.
+with_fake([asks("transfer_to_billing", ["{}"]), said("What order?"), said("Done.")]) do |fake|
+  desk(fake, tools).thread("user-42", store).or_panic.run("Money back!")
+  later = desk(fake, tools).thread("user-42", store).or_panic
+  assert_eq later.active, "billing", "the one who had it"
+  assert_eq show(later.run("42")), "Done.", "goes on"
+  assert_eq fake.bodies[2]["messages"].size, 6, "from there"
+end
+
+# A call that waits, and a member that passes on once it was decided.
+refunds.clear
+with_fake([asks("refund", [%({"order":"7"})]), asks("transfer_to_front", ["{}"]), said("Anything else?")]) do |fake|
+  team = Team.new
+  billing = Agent.new(gpt(fake), "You do invoices.", tools)
+  billing.hold = ->(call : ToolCall) : Bool { call.name == "refund" }
+  team.add("billing", billing, "invoices")
+  team.add("front", Agent.new(gpt(fake), "You greet."), "everything else")
+  assert_eq show(team.run("Refund 7.")), "held", "waits"
+  assert_eq team.agent.pending.map(&.name), ["refund"], "for this"
+  assert_eq show(team.resume { |call| nil }), "Anything else?", "goes on, to the end"
+  assert_eq [refunds.join, team.active], ["7", "front"], "the call ran and the other took over"
+end
+
+# A failure of the one who took over is not the end of the conversation.
+with_fake([asks("transfer_to_billing", ["{}"]), Answer.new(500, "{}"), said("Here I am.")]) do |fake|
+  team = desk(fake, tools)
+  assert_eq show(team.run("Money back!")), "http_500", "failed"
+  assert_eq show(team.resume), "Here I am.", "goes on where it was"
+end
+
+# Passing on for ever is stopped.
+with_fake((0...20).to_a.map { |turn| asks(turn.even? ? "transfer_to_billing" : "transfer_to_front", ["{}"]) }) do |fake|
+  assert_eq show(desk(fake, tools).run("Hm.")), "max_steps", "stopped"
+  assert_eq fake.bodies.size, 11, "after ten times"
+end
+
+# Members of different providers: each gets the conversation in its own JSON.
+def claude_calls(name : String) : Answer
+  events(%({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"s"}}|{"type":"content_block_stop","index":0}|{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"#{name}","input":{}}}|{"type":"content_block_stop","index":1}|{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}|{"type":"message_stop"}).split('|'))
+end
+
+with_fake([claude_calls("transfer_to_gpt")]) do |first|
+  with_fake([said("Hello.")]) do |second|
+    team = Team.new
+    team.add("claude", Agent.new(Claude.new(key: "k", base_url: first.url), "One."), "first")
+    team.add("gpt", Agent.new(gpt(second), "Two."), "second")
+    assert_eq show(team.run("Hi.")), "Hello.", "answer"
+    assert_eq second.bodies[0]["messages"][2]["tool_calls"][0]["id"].as_s, "call00000", "translated"
+  end
+end
+
+# Claude's thinking is bound to the tools it had.
+with_fake([claude_calls("look")]) do |fake|
+  agent = Agent.new(Claude.new(key: "k", base_url: fake.url))
+  agent.max_steps = 1
+  agent.run("Hi.")
+  agent.tools = [refund]
+  assert_eq agent.messages[1]["content"].as_a.map { |block| block["type"].as_s }, ["tool_use"], "it goes with them"
+end
+puts "team ok"

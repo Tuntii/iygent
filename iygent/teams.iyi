@@ -1,0 +1,108 @@
+# Agents that take one conversation over from each other. Each keeps its own instructions, tools and
+# model, and has a tool for every other member that passes the conversation on.
+#
+#     team = Team.new
+#     team.add("front", front, "finds out what it is about")
+#     team.add("billing", billing, "invoices and refunds")
+#     puts team.run("I want my money back").or("sorry")
+#     team.active   # "billing", which answers the next `run` too
+#
+# For one agent that asks others and keeps the last word, use `as_tool`.
+
+module iygent/teams
+
+import std/json::{Any}
+import iygent/agents::{Agent}
+import iygent/models::{ModelError, ToolCall}
+import iygent/stores::{MemoryStore, Store, StoreError}
+import iygent/tools::{Media, Tool, ToolOutput}
+
+# How often one `run` or `resume` may pass the conversation on.
+PASSES = 10
+
+pub class Team
+  # Whose turn it is; the first member added starts.
+  getter active : String = ""
+  @members : Hash(String, Agent) = {} of String => Agent
+  @about : Hash(String, String) = {} of String => String
+  @next : String? = nil
+  @store : Store = MemoryStore.new
+  @id : String = "team"
+
+  def initialize
+  end
+
+  # *about* tells the others when to pass the conversation to this one. The name becomes part of a
+  # tool's name: letters, digits, '-' and '_'.
+  def add(name : String, agent : Agent, about : String) : Nil
+    @members.each { |_, other| other.tools = other.tools + [pass(name, about)] }
+    agent.tools = agent.tools + @about.map { |other, what| pass(other, what) }
+    @members[name] = agent
+    @about[name] = about
+    @active = name if @active.empty?
+  end
+
+  # The member whose turn it is, for its `pending`, `messages` and `usage`.
+  def agent : Agent
+    @members[@active]
+  end
+
+  # Keeps the conversation, and whose turn it is, in *store* under *id*, and goes on with what is there.
+  def thread(id : String, store : Store) : Team | StoreError
+    @id = id
+    @store = store
+    active = store.get("#{id}/active")!
+    @active = active if active && @members[active]?
+    agent.thread(id, store)!
+    self
+  end
+
+  def run(prompt : String, files : Array(Media) = [] of Media) : String | ModelError
+    run(prompt, files) { |text| nil }
+  end
+
+  # The block gets the text as the models write it.
+  def run(prompt : String, files : Array(Media) = [] of Media, &block : String -> Nil) : String | ModelError
+    @next = nil
+    follow(open!.run(prompt, files) { |text| block.call(text) }, block)
+  end
+
+  # Goes on with a run that did not finish, as `Agent#resume` does.
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }) : String | ModelError
+    @next = nil
+    follow(open!.resume(on_text), on_text)
+  end
+
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }, &block : ToolCall -> String?) : String | ModelError
+    @next = nil
+    follow(open!.resume(on_text) { |call| block.call(call) }, on_text)
+  end
+
+  # The member whose turn it is, with the conversation as the last one left it: `thread` translates
+  # it when their models, instructions or tools differ.
+  private def open : Agent | ModelError
+    opened = agent.thread(@id, @store)
+    opened.is_a?(StoreError) ? ModelError.new("store", opened.message) : opened
+  end
+
+  private def follow(answer : String | ModelError, on_text : Proc(String, Nil)) : String | ModelError
+    PASSES.times do
+      name = @next
+      return answer if name.nil? || answer.is_a?(ModelError)
+      @next = nil
+      @active = name
+      failed = @store.put("#{@id}/active", name)
+      return ModelError.new("store", failed.message) if failed
+      answer = open!.resume(on_text)
+    end
+    @next.nil? ? answer : ModelError.new("max_steps", "passed on #{PASSES} times without an answer")
+  end
+
+  private def pass(name : String, about : String) : Tool
+    description = "Passes the conversation on to #{name}: #{about}. #{name} sees all that was said and answers from there on."
+    Tool.new("transfer_to_#{name}", description, %({"type":"object","properties":{},"additionalProperties":false}), ->(args : Any) : ToolOutput {
+      @next = name
+      ToolOutput.new("#{name} goes on from here", last: true)
+    })
+  end
+end
