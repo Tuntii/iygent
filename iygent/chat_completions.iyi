@@ -6,6 +6,7 @@
 
 module iygent/chat_completions
 
+import std/http::{Response}
 import std/json::{JSON, Any}
 import iygent/read::{int_at, list_at, text_at, value_at}
 import iygent/tools::{Media, Tool}
@@ -103,6 +104,27 @@ pub class OpenAI < Model
 
   def reply : Reply
     OpenAIReply.new
+  end
+
+  # So many texts of an `Index` stay below what any provider takes in one request.
+  TEXTS = 32
+
+  def embed(texts : Array(String)) : Array(Array(Float64)) | ModelError
+    vectors = [] of Array(Float64)
+    while vectors.size < texts.size
+      some = texts[vectors.size, TEXTS]
+      fields = dressed({"model" => Any.new(model), "input" => Any.new(some.map { |text| Any.new(text) })})
+      read = ->(response : Response) : Array(Array(Float64)) | ModelError { vectors_in(response.body, some.size) }
+      vectors.concat(post("/embeddings", fields, "application/json", -> : Bool { false }, read)!)
+    end
+    vectors
+  end
+
+  private def vectors_in(body : String, count : Int32) : Array(Array(Float64)) | ModelError
+    list = list_at(JSON.parse?(body), "data").sorted_by { |one| int_at(one, "index") || 0_i64 }
+    vectors = list.map { |one| list_at(one, "embedding").map { |number| number.as_f? || (number.as_i64? || 0_i64).to_f } }
+    return ModelError.new("bad_response", "#{count} texts got #{vectors.size} vectors") if vectors.size != count || vectors.any?(&.empty?)
+    vectors
   end
 end
 

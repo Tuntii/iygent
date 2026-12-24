@@ -1,0 +1,192 @@
+# Texts of yours that a model can search by what they mean.
+#
+#     index = Index.new(model("openai:text-embedding-3-small").or_panic).keep("docs", FileStore.new("data")).or_panic
+#     Dir.glob("docs/*.md").each { |path| index.add(path, File.read(path)).or_panic }
+#     agent = Agent.new(Claude.new, "Answer from the handbook.", [index.as_tool("handbook", "Searches the handbook")])
+
+module iygent/indexes
+
+import std/json::{JSON, Any}
+import std/math::{Math}
+import std/text
+import iygent/models::{Model, ModelError}
+import iygent/read::{list_at, text_at, value_at}
+import iygent/stores::{Store, StoreError}
+import iygent/tools::{Tool, ToolError}
+
+# A piece of a text that was found. *id* is the text's name, and *score* is 1 for the same meaning
+# and about 0 for none in common.
+pub struct Passage
+  getter id : String
+  getter text : String
+  getter score : Float64
+
+  def initialize(@id : String, @text : String, @score : Float64)
+  end
+end
+
+struct Piece
+  getter id : String
+  getter text : String
+  # Of length 1, so that a product is the cosine.
+  getter vector : Array(Float64)
+
+  def initialize(@id : String, @text : String, @vector : Array(Float64))
+  end
+end
+
+# shortcut: every search reads every piece, and all are held in memory and written whole; use a
+# vector database, as a tool of your own, past some ten thousand pieces.
+pub class Index
+  getter model : Model
+  @size : Int32
+  @overlap : Int32
+  @pieces : Array(Piece) = [] of Piece
+  @store : Store? = nil
+  @id : String = ""
+
+  # *model* is one made for embeddings. Texts are searched in pieces of *size* bytes at most, each
+  # starting with the last *overlap* bytes of the one before.
+  def initialize(@model : Model, @size : Int32 = 1000, @overlap : Int32 = 200)
+  end
+
+  # Starts with what *store* has under *id*, and keeps the pieces there after every change.
+  def keep(id : String, store : Store) : Index | StoreError
+    text = store.get(id)!
+    @id = id
+    @store = store
+    return self if text.nil?
+    kept = JSON.parse?(text)
+    return StoreError.new("what is kept under '#{id}' is not an index") if value_at(kept, "pieces").nil?
+    return StoreError.new("'#{id}' was made with #{text_at(kept, "model")}, and vectors of #{made_with} do not compare with those") if text_at(kept, "model") != made_with
+    @pieces = list_at(kept, "pieces").map do |piece|
+      Piece.new(text_at(piece, "id") || "", text_at(piece, "text") || "", list_at(piece, "vector").map { |number| number.as_f? || (number.as_i64? || 0_i64).to_f })
+    end
+    self
+  end
+
+  def add(id : String, text : String) : ModelError?
+    add({id => text})
+  end
+
+  # Adds texts by name, in place of older ones of the same name. One that has not changed costs
+  # nothing, so a program may add all of them each time it starts.
+  def add(texts : Hash(String, String)) : ModelError?
+    fresh = [] of {String, String}
+    changed = [] of String
+    texts.each do |id, text|
+      pieces = Index.split(text, @size, @overlap)
+      next if pieces == @pieces.select { |piece| piece.id == id }.map(&.text)
+      changed << id
+      pieces.each { |piece| fresh << {id, piece} }
+    end
+    return nil if changed.empty?
+    vectors = @model.embed(fresh.map { |piece| piece[1] })!
+    @pieces = @pieces.reject { |piece| changed.includes?(piece.id) }
+    fresh.each_with_index { |piece, index| @pieces << Piece.new(piece[0], piece[1], unit(vectors[index])) }
+    save
+  end
+
+  def remove(id : String) : ModelError?
+    @pieces = @pieces.reject { |piece| piece.id == id }
+    save
+  end
+
+  # The *count* pieces closest to *query* in meaning, the closest first.
+  def search(query : String, count : Int32 = 4) : Array(Passage) | ModelError
+    return [] of Passage if @pieces.empty?
+    wanted = unit(@model.embed([query])![0])
+    @pieces.map { |piece| Passage.new(piece.id, piece.text, product(piece.vector, wanted)) }.sorted_by { |found| -found.score }.first(count)
+  end
+
+  # The search as a tool; the model gets each piece with the name of its text.
+  def as_tool(name : String, description : String, count : Int32 = 4) : Tool
+    schema = %({"type":"object","properties":{"query":{"type":"string","description":"What to look for, in words that the text may use."}},"required":["query"],"additionalProperties":false})
+    Tool.new(name, description, schema, ->(args : Any) : String | ToolError {
+      query = text_at(args, "query")
+      found = query.nil? ? ToolError.new("missing required field 'query'") : search(query, count)
+      case found
+      in ToolError      then found
+      in ModelError     then ToolError.new("#{found.kind}: #{found.message}")
+      in Array(Passage) then found.empty? ? "nothing found" : found.map { |one| "[#{one.id}]\n#{one.text}" }.join("\n\n")
+      end
+    })
+  end
+
+  # *text* in pieces of *size* bytes at most. A piece ends where a paragraph does, or else a line, a
+  # sentence or a word, and the next one starts with its last *overlap* bytes, from a word on.
+  def self.split(text : String, size : Int32 = 1000, overlap : Int32 = 200) : Array(String)
+    # A letter takes up to four bytes.
+    raise "pieces of #{size} bytes are too small" if size < 4
+    raise "an overlap of #{overlap} is too much for pieces of #{size}: it has to be less than half" if overlap * 2 >= size
+    pieces = [] of String
+    start = 0
+    while start < text.bytesize
+      stop = text.bytesize - start <= size ? text.bytesize : ending(text, start, start + size)
+      piece = text[start, stop - start].strip
+      pieces << piece unless piece.empty?
+      break if stop == text.bytesize
+      start = beginning(text, [stop - overlap, start + 1].max, stop)
+    end
+    pieces
+  end
+
+  # Where to end a piece that may reach to *limit*: in its second half, or it would be too short.
+  private def self.ending(text : String, start : Int32, limit : Int32) : Int32
+    half = start + (limit - start) // 2
+    part = text[half, limit - half]
+    ["\n\n", "\n", ". ", " "].each do |mark|
+      if at = part.rindex(mark)
+        return half + at + mark.bytesize
+      end
+    end
+    while inside?(text, limit)
+      limit = limit - 1
+    end
+    limit
+  end
+
+  # The first word that starts at *from* or later, but not past *stop*.
+  private def self.beginning(text : String, from : Int32, stop : Int32) : Int32
+    at = from
+    while at < stop
+      return at if text.byte_at(at - 1) <= 32_u8
+      at = at + 1
+    end
+    while inside?(text, from)
+      from = from + 1
+    end
+    from
+  end
+
+  # Whether *at* is in the middle of a letter.
+  private def self.inside?(text : String, at : Int32) : Bool
+    at < text.bytesize && (text.byte_at(at) & 0xC0_u8) == 0x80_u8
+  end
+
+  private def unit(vector : Array(Float64)) : Array(Float64)
+    length = Math.sqrt(product(vector, vector))
+    length == 0.0 ? vector : vector.map { |number| number / length }
+  end
+
+  private def product(one : Array(Float64), other : Array(Float64)) : Float64
+    sum = 0.0
+    one.each_with_index { |number, index| sum = sum + number * other[index] }
+    sum
+  end
+
+  # What the vectors depend on: the model, and settings such as the number of dimensions.
+  private def made_with : String
+    @model.extra.empty? ? @model.model : "#{@model.model} #{Any.new(@model.extra).to_json}"
+  end
+
+  private def save : ModelError?
+    store = @store
+    return nil if store.nil?
+    pieces = @pieces.map do |piece|
+      Any.new({"id" => Any.new(piece.id), "text" => Any.new(piece.text), "vector" => Any.new(piece.vector.map { |number| Any.new(number.round(6)) })})
+    end
+    failed = store.put(@id, Any.new({"model" => Any.new(made_with), "pieces" => Any.new(pieces)}).to_json)
+    failed.nil? ? nil : ModelError.new("store", failed.message)
+  end
+end

@@ -253,39 +253,55 @@ pub abstract class Model
     nil
   end
 
+  # A list of numbers for each text; the lists of texts that mean the same are close to each other.
+  # An `Index` searches them.
+  def embed(texts : Array(String)) : Array(Array(Float64)) | ModelError
+    ModelError.new("no_embeddings", "#{model} has no embeddings: open a model that is made for them")
+  end
+
   # Sends the conversation and answers the model's next turn; *on_text* gets the text as it arrives.
-  # Temporary failures are tried again, but not once text was handed out: it would come twice.
   # *schema* is the JSON Schema the reply has to fit.
   def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
-    key = @key
-    return ModelError.new("no_key", "no API key: set #{key_name}") if key.nil? || key.empty?
-    headers = {"Content-Type" => "application/json", "Accept" => "text/event-stream"}
-    auth(key).each { |name, value| headers[name] = value }
-    @headers.each { |name, value| headers[name] = value }
     shape = schema.nil? ? nil : shaped(schema)
     if schema && shape.nil?
       system = "#{system}\n\nAnswer with one JSON object that fits this JSON Schema, and with nothing else:\n#{schema.to_json}".strip
     end
-    fields = body(system, messages, tools)
-    @extra.each { |name, value| value.raw.nil? ? fields.delete(name) : (fields[name] = value) }
+    fields = dressed(body(system, messages, tools))
     # One level deep: Claude's schema shares a field with its effort.
     (shape || {} of String => Any).each do |name, value|
       before = fields[name]?
       inside = before.nil? ? nil : before.as_h?
       fields[name] = inside ? Any.new(inside.merge(value.as_h)) : value
     end
-    text = Any.new(fields).to_json
 
     spoke = false
     heard = ->(piece : String) : Nil {
       spoke = true
       on_text.call(piece)
     }
+    post(path, fields, "text/event-stream", -> : Bool { spoke }, ->(response : Response) : Turn | ModelError { stream(response, heard) })
+  end
+
+  # *fields* with `extra` laid over them.
+  private def dressed(fields : Hash(String, Any)) : Hash(String, Any)
+    @extra.each { |name, value| value.raw.nil? ? fields.delete(name) : (fields[name] = value) }
+    fields
+  end
+
+  # Sends *fields* to *path* and answers what *read* makes of a good response. Temporary failures are
+  # tried again, but not once *spoke* says that text was handed out: it would come twice.
+  private def post(path : String, fields : Hash(String, Any), accept : String, spoke : Proc(Bool), read : Proc(Response, R)) : R | ModelError forall R
+    key = @key
+    return ModelError.new("no_key", "no API key: set #{key_name}") if key.nil? || key.empty?
+    headers = {"Content-Type" => "application/json", "Accept" => accept}
+    auth(key).each { |name, value| headers[name] = value }
+    @headers.each { |name, value| headers[name] = value }
+    text = Any.new(fields).to_json
     tries = 0
     while true
-      result = ask(headers, text, heard)
+      result = ask(path, headers, text, read)
       return result unless result.is_a?(ModelError)
-      return result if spoke || tries >= @retries || !result.temporary?
+      return result if spoke.call || tries >= @retries || !result.temporary?
       wait = result.retry_after || @backoff * (1 << tries)
       return result if wait > MAX_WAIT
       return ModelError.new("cancelled", "cancelled") if sleep(wait).is_a?(Cancelled)
@@ -294,16 +310,13 @@ pub abstract class Model
   end
 
   # One request. No redirects: std/http would carry a key in `x-api-key` on to the next host.
-  private def ask(headers : Hash(String, String), body : String, on_text : Proc(String, Nil)) : Turn | ModelError
+  private def ask(path : String, headers : Hash(String, String), body : String, read : Proc(Response, R)) : R | ModelError forall R
     result = HTTP.open("POST", @base_url + path, headers, body, redirects: 0, timeout_ms: IDLE_MS) do |response|
-      response.status == 200 ? stream(response, on_text) : refused(response)
+      response.status == 200 ? read.call(response) : refused(response)
     end
-    case result
-    in Turn, ModelError then result
-    in Cancelled        then ModelError.new("cancelled", "cancelled")
-    in SocketError      then ModelError.new("network", result.message)
-    in HTTPError        then ModelError.new("network", result.message)
-    end
+    return ModelError.new("cancelled", "cancelled") if result.is_a?(Cancelled)
+    return ModelError.new("network", result.message) if result.is_a?(SocketError) || result.is_a?(HTTPError)
+    result
   end
 
   private def stream(response : Response, on_text : Proc(String, Nil)) : Turn | ModelError

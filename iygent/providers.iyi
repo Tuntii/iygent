@@ -31,6 +31,8 @@ pub struct Provider
     new("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", schemas: false),
     new("xai", "https://api.grok.com/v1", "XAI_API_KEY"),
     new("ollama", "http://localhost:11434/v1", "OLLAMA_API_KEY"),
+    # Embeddings alone; Anthropic has none and points to it.
+    new("voyage", "https://api.voyageai.com/v1", "VOYAGE_API_KEY"),
   ]
 
   # The provider and the model's own name in "PROVIDER:MODEL".

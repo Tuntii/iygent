@@ -15,7 +15,7 @@ assert_eq address("openrouter:vendor/model:free"), "vendor/model:free at https:/
 assert_eq address("gemini:g"), "g at https://generativelanguage.googleapis.com/v1beta/openai/chat/completions, GEMINI_API_KEY", "gemini"
 claude = model("claude:claude-haiku-5-5", key: "k").or_panic
 assert claude.is_a?(Claude) && claude.model == "claude-haiku-5-5", "claude is its own API"
-assert_eq address("acme:m"), "no provider named 'acme': it is one of claude, openai, openrouter, gemini, groq, mistral, deepseek, xai, ollama", "unknown"
+assert_eq address("acme:m"), "no provider named 'acme': it is one of claude, openai, openrouter, gemini, groq, mistral, deepseek, xai, ollama, voyage", "unknown"
 assert_eq address("gpt"), "'gpt' names no provider: write PROVIDER:MODEL, for example openai:gpt", "no provider at all"
 
 # Mistral refuses a field it does not know; a program's own fields stay.

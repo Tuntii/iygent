@@ -35,6 +35,7 @@ pub import iygent/mcp
 pub import iygent/providers
 pub import iygent/fallbacks
 pub import iygent/graphs
+pub import iygent/indexes
 
 pub alias Agent = ::Iygent::Agents::Agent
 pub alias Claude = ::Iygent::Anthropic::Claude
@@ -52,6 +53,8 @@ pub alias Event = ::Iygent::Agents::Event
 pub alias Fallback = ::Iygent::Fallbacks::Fallback
 pub alias Graph = ::Iygent::Graphs::Graph
 pub alias GraphError = ::Iygent::Graphs::GraphError
+pub alias Index = ::Iygent::Indexes::Index
+pub alias Passage = ::Iygent::Indexes::Passage
 pub alias Pause = ::Iygent::Graphs::Pause
 pub alias Media = ::Iygent::Tools::Media
 pub alias Image = ::Iygent::Tools::Media
