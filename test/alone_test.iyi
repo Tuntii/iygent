@@ -1,0 +1,20 @@
+# What a program can write that imports iygent and nothing else: std/json stays out of here.
+
+module test/alone_test
+
+import iygent::{Agent, Claude, Fallback, ModelError, OpenAI, shape}
+import iygent/testing::{said, with_fake}
+
+struct Review
+  getter stars : Int32
+
+  derive shape
+end
+
+with_fake([said(%({"stars":4}))]) do |fake|
+  review = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url)).ask("Read this.", Review)
+  assert_eq review.is_a?(ModelError) ? 0 : review.stars, 4, "an answer as a value"
+end
+assert_eq Fallback.new([OpenAI.new("a", key: "k"), OpenAI.new("b", key: "k")]).models.map(&.model), ["a", "b"], "two of one class"
+assert_eq Fallback.new([Claude.new(key: "k"), OpenAI.new("b", key: "k")]).models.size, 2, "and of two"
+puts "alone ok"

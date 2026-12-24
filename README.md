@@ -128,8 +128,9 @@ agent.compact_at = 150_000
 agent.run("Where were we?")
 ```
 
-`thread` saves the conversation after every step and goes on with the one that is there, also under
-other instructions, other tools or another provider. Past `compact_at` tokens the model writes a
+`thread` answers an agent for that conversation, so one agent serves many people at the same time. It
+saves after every step and goes on with what is there, also under other instructions, other tools or
+another provider. Past `compact_at` tokens the model writes a
 summary, and the conversation goes on from that. `MemoryStore` keeps it for as long as the program
 runs, and `impl Store for Database` anywhere else.
 
@@ -144,7 +145,8 @@ agent.pending.each { |call| puts "#{call.name} #{call.text}" }
 agent.resume { |call| allowed?(call) ? nil : "the user said no" }
 ```
 
-nil runs a call, and a text refuses it and tells the model why. `resume` also goes on with a run that
+nil runs a call, and a text refuses it and tells the model why. The decision holds for the calls in
+`pending` alone. `resume` also goes on with a run that
 stopped at an error, at `max_steps`, or with your program.
 
 ## Agents together
@@ -165,6 +167,8 @@ team.add("billing", billing, "invoices and refunds")
 team.run("I want my money back.")
 team.active                                           # "billing"
 ```
+
+`team.thread(id, store)` keeps it, as an agent's does.
 
 Many prompts at a time, or agents side by side with iyi's own `group`:
 

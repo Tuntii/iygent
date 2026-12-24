@@ -3,7 +3,7 @@
 module test/team_test
 
 import std/json::{JSON, Any}
-import iygent::{Agent, Claude, MemoryStore, ModelError, OpenAI, Team, Tool, ToolCall}
+import iygent::{Agent, Claude, MemoryStore, ModelError, OpenAI, Store, StoreError, Team, Tool, ToolCall}
 import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
 
 def show(answer : String | ModelError) : String
@@ -82,8 +82,10 @@ end
 
 # Passing on for ever is stopped.
 with_fake((0...20).to_a.map { |turn| asks(turn.even? ? "transfer_to_billing" : "transfer_to_front", ["{}"]) }) do |fake|
-  assert_eq show(desk(fake, tools).run("Hm.")), "max_steps", "stopped"
+  team = desk(fake, tools)
+  assert_eq show(team.run("Hm.")), "max_steps", "stopped"
   assert_eq fake.bodies.size, 11, "after ten times"
+  assert_eq team.active, "billing", "with the one it was passed to last"
 end
 
 # Members of different providers: each gets the conversation in its own JSON.
@@ -108,5 +110,57 @@ with_fake([claude_calls("look")]) do |fake|
   agent.run("Hi.")
   agent.tools = [refund]
   assert_eq agent.messages[1]["content"].as_a.map { |block| block["type"].as_s }, ["tool_use"], "it goes with them"
+end
+
+# One team for many people, each in a thread of their own.
+with_fake([asks("transfer_to_billing", ["{}"]), said("Hi Ada."), said("Hi Bob.")]) do |fake|
+  team = desk(fake, tools)
+  ada = team.thread("t/ada", store).or_panic
+  bob = team.thread("t/bob", store).or_panic
+  ada.run("I am Ada.")
+  bob.run("I am Bob.")
+  assert_eq [ada.active, bob.active, team.active], ["billing", "front", "front"], "whose turn it is, for each"
+  assert !fake.bodies[2].to_json.includes?("Ada"), "nothing of the other one"
+  assert_eq names(fake.bodies[2]), ["transfer_to_billing"], "one way to each member"
+end
+
+# A tool that ran is not run again because the store failed after it.
+class Shaky
+  property failing : Bool = false
+  getter inner : MemoryStore = MemoryStore.new
+
+  def initialize
+  end
+end
+
+impl Store for Shaky
+  def get(key : String) : String | StoreError | Nil
+    @inner.get(key)
+  end
+
+  def put(key : String, text : String) : StoreError?
+    @failing ? StoreError.new("full") : @inner.put(key, text)
+  end
+
+  def delete(key : String) : StoreError?
+    @inner.delete(key)
+  end
+end
+
+shaky = Shaky.new
+refunds.clear
+once = Tool.new("refund", "Refunds", %({"type":"object","properties":{}}), ->(args : Any) : String {
+  refunds << "x"
+  shaky.failing = true
+  "refunded"
+})
+with_fake([asks("refund", ["{}"]), said("Done.")]) do |fake|
+  team = Team.new
+  team.add("billing", Agent.new(gpt(fake), "", [once]), "invoices")
+  team = team.thread("shaky", shaky).or_panic
+  assert_eq show(team.run("Refund.")), "store", "not saved"
+  shaky.failing = false
+  assert_eq show(team.resume), "Done.", "goes on"
+  assert_eq refunds.size, 1, "ran once"
 end
 puts "team ok"

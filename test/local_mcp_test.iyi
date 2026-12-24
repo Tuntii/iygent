@@ -112,9 +112,10 @@ assert_eq ask(old, "die", "{}"), "error: the server ended without an answer", "i
 assert ask(old, "echo", "{}").includes?("ping") == false, "greeted again"
 old.close
 
-# It sees no variable that it was not given.
-ENV["IYGENT_SECRET"] = "s3cret"
+# It sees no variable that it was not given, nor one that was set before it was started again.
 given = start("new", {"IYGENT_GIVEN" => "yes"})
+given.close
+ENV["IYGENT_SECRET"] = "s3cret"
 assert_eq ask(given, "env", "{}"), "IYGENT_SECRET=none IYGENT_GIVEN=yes", "the environment"
 given.close
 

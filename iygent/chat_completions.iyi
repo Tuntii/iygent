@@ -225,8 +225,7 @@ class OpenAIReply < Reply
 
   def finish : Turn | ModelError
     stop = case @stop
-           when "stop"       then @open.empty? ? Stop::Done : Stop::Tools
-           when "tool_calls" then Stop::Tools
+           when "stop", "tool_calls" then @open.empty? ? Stop::Done : Stop::Tools
            when "length"
              return ModelError.new("max_tokens", "the reply was cut off at the token limit")
            when "content_filter"

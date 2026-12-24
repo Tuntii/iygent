@@ -13,6 +13,10 @@ import std/sse::{EventParser}
 import iygent/read::{int_at, list_at, text_at, value_at}
 import iygent/tools::{Media, Tool}
 
+# The field that holds what a model wrote for a call when that is no JSON object, where only an
+# object may stand. Taken for no arguments at all, a call that broke off could do anything.
+pub UNREADABLE = "INVALID_JSON"
+
 # A tool the model asked for. *args* is nil when what it wrote is not JSON; *text* is what it wrote.
 pub struct ToolCall
   getter id : String
@@ -83,7 +87,7 @@ pub struct Message
         type, _, data = (text_at(part, "image_url", "url") || text_at(part, "file", "file_data") || "").partition(";base64,")
         files << Media.new(type.starts_with?("data:") ? type[5, type.bytesize] : type, data, text_at(part, "file", "filename") || "")
       when "tool_use"
-        calls << ToolCall.new(text_at(part, "id") || "", text_at(part, "name") || "", (value_at(part, "input") || Any.new({} of String => Any)).to_json)
+        calls << ToolCall.new(text_at(part, "id") || "", text_at(part, "name") || "", text_at(part, "input", UNREADABLE) || (value_at(part, "input") || Any.new({} of String => Any)).to_json)
       when "tool_result"
         inside = read(part)
         failed = value_at(part, "is_error")

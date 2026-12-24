@@ -15,8 +15,10 @@ import iygent/tools::{Media, Tool}
 pub class Fallback < Model
   getter models : Array(Model)
 
-  def initialize(@models : Array(Model))
-    raise "a Fallback needs at least one model" if @models.empty?
+  # Of any element type: two models of one class make an array of that class.
+  def initialize(models : Array(M)) forall M
+    raise "a Fallback needs at least one model" if models.empty?
+    @models = models.map(&.as(Model))
     super(@models[0].model, @models[0].base_url, nil, Any.new(@models[0].extra).to_json, {} of String => String)
   end
 

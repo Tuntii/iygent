@@ -115,7 +115,8 @@ pub macro fields(fields)
   end
 
   # The JSON Schema of this type, as a provider wants it for an answer.
-  def self.json_schema : ::Std::Json::Any
+  # Without its type, which a program would have to import std/json for.
+  def self.json_schema
     learned.object(true)
   end
 

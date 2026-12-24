@@ -178,6 +178,9 @@ end
 
 pub def schema(type : T.class) : Hash(String, Any) forall T
   {% if T < ::Enum %}
+    {% if T.annotation(::Flags) %}
+      {% raise "a model picks one name of an enum, and #{T} is `@[Flags]`: make the field an Array of a plain enum" %}
+    {% end %}
     names = {{ T.constants.map(&.stringify.underscore) }}
     {"type" => Any.new("string"), "enum" => Any.new(names.map { |name| Any.new(name) })}
   {% elsif T.class.has_method?("json_schema") %}

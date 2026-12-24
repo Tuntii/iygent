@@ -3,7 +3,7 @@
 module test/index_test
 
 import std/json::{JSON, Any}
-import iygent::{Agent, Claude, Index, MemoryStore, ModelError, OpenAI, Passage, StoreError, model}
+import iygent::{Agent, Claude, Index, MemoryStore, ModelError, OpenAI, Passage, Store, StoreError, model}
 import iygent/testing::{Answer, Fake, asks, said, with_fake}
 
 # Pieces end where a paragraph, a line, a sentence or a word does.
@@ -101,5 +101,39 @@ with_fake([vectors([[1.0, 0.0]]), asks("docs", [%({"query":"tea"}), "{}"]), vect
   assert_eq agent.run("Is tea hot?"), "Hot.", "answer"
   sent = fake.bodies[3]["messages"]
   assert_eq [sent[2]["content"].as_s, sent[3]["content"].as_s], ["[tea.md]\nTea is hot.", "Error: missing required field 'query'"], "the pieces, with their names"
+end
+
+# What could not be saved is saved by the next `add`, and not taken for known.
+class Shaky
+  property failing : Bool = false
+  getter inner : MemoryStore = MemoryStore.new
+
+  def initialize
+  end
+end
+
+impl Store for Shaky
+  def get(key : String) : String | StoreError | Nil
+    @inner.get(key)
+  end
+
+  def put(key : String, text : String) : StoreError?
+    @failing ? StoreError.new("full") : @inner.put(key, text)
+  end
+
+  def delete(key : String) : StoreError?
+    @inner.delete(key)
+  end
+end
+
+shaky = Shaky.new
+with_fake([vectors([[1.0, 0.0]])]) do |fake|
+  index = Index.new(gpt(fake)).keep("docs", shaky).or_panic
+  shaky.failing = true
+  assert !index.add("tea.md", "Tea is hot.").nil?, "not saved"
+  shaky.failing = false
+  assert index.add("tea.md", "Tea is hot.").nil?, "saved"
+  assert !shaky.inner.get("docs").nil?, "there"
+  assert_eq fake.bodies.size, 1, "without paying again"
 end
 puts "index ok"

@@ -5,7 +5,7 @@ module test/thread_test
 import std/dir::{Dir}
 import std/file::{File}
 import std/json::{JSON, Any}
-import iygent::{Agent, Claude, Event, Fallback, FileStore, MemoryStore, Model, ModelError, OpenAI, StoreError, Tool, ToolCall, ToolOutput, Usage}
+import iygent::{Agent, Claude, Event, Fallback, FileStore, MemoryStore, Model, ModelError, OpenAI, StoreError, Tool, ToolCall, ToolError, ToolOutput, Usage}
 import iygent/models::{Stop, Turn}
 import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
 
@@ -204,6 +204,99 @@ with_fake([asks("pay", ["{}", %({"to":"Bob"})]), said("oh")]) do |fake|
   agent.guard = ->(call : ToolCall) : String? { call.text.includes?("Bob") ? "not Bob" : nil }
   agent.run("go")
   assert_eq seen.sorted, ["tool pay 0 not Bob", "tool pay 0 the tool crashed: no such key \"to\"", "turn m 0 ok", "turn m 1 ok"], "turns and calls, refused ones too"
+end
+
+# One agent for many people: each thread is a conversation of its own, also side by side.
+with_fake([said("Hi Ada."), said("Hi Bob."), said("Ada.")]) do |fake|
+  agent = Agent.new(gpt(fake), "Be brief.", [pay])
+  agent.max_steps = 7
+  ada = agent.thread("p/ada", store).or_panic
+  bob_ = agent.thread("p/bob", store).or_panic
+  ada.run("I am Ada, PIN 1234.")
+  bob_.run("I am Bob.")
+  assert !fake.bodies[1].to_json.includes?("Ada"), "nothing of the other one"
+  assert_eq show(ada.run("Who am I?")), "Ada.", "goes on"
+  assert_eq [agent.messages.size, ada.messages.size, bob_.messages.size, bob_.max_steps], [0, 4, 2, 7], "apart, with the same settings"
+end
+
+# A decision is about the calls that waited and about no later one.
+paid.clear
+with_fake([asks("pay", [%({"to":"Ann"})]), Answer.new(500, "{}"), asks("pay", [%({"to":"Mallory"})])]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.hold = ->(call : ToolCall) : Bool { true }
+  agent.run("Pay Ann.")
+  assert_eq show(agent.resume { |call| nil }), "http_500", "paid, and then a failure"
+  assert_eq show(agent.resume { |call| nil }), "held", "the next call waits"
+  assert_eq paid, ["Ann"], "and did not run"
+end
+
+# A prompt that the provider cannot take is sent again by `resume`, and gone with the next prompt.
+with_fake([said("Hi."), Answer.new(400, "{}"), Answer.new(400, "{}"), said("Hello.")]) do |fake|
+  agent = Agent.new(gpt(fake)).thread("bad", store).or_panic
+  agent.run("Hi.")
+  assert_eq show(agent.run("TOO LONG")), "http_400", "refused"
+  assert_eq show(agent.resume), "http_400", "and again"
+  later = Agent.new(gpt(fake)).thread("bad", store).or_panic
+  assert_eq show(later.run("Never mind.")), "Hello.", "answer"
+  assert_eq fake.bodies[3]["messages"].as_a.map { |one| one["content"].as_s }, ["Hi.", "Hi.", "Never mind."], "without it"
+end
+
+# What the model declined is gone, also when another program or provider went on with it.
+declined = events([%({"type":"message_delta","delta":{"stop_reason":"refusal"}}), %({"type":"message_stop"})])
+with_fake([said("Hi."), Answer.new(500, "{}"), declined]) do |fake|
+  Agent.new(gpt(fake)).thread("no", store).or_panic.run("Hi.")
+  Agent.new(gpt(fake)).thread("no", store).or_panic.run("BAD")
+  later = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("no", store).or_panic
+  assert_eq show(later.resume), "refusal", "declined"
+  assert_eq later.messages.size, 2, "gone"
+end
+
+# A reply without a word leaves no empty message behind: providers refuse those.
+with_fake([events([%({"type":"message_delta","delta":{"stop_reason":"end_turn"}}), %({"type":"message_stop"})]), events([%({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})])]) do |fake|
+  claude = Agent.new(Claude.new(key: "k", base_url: fake.url))
+  assert_eq [show(claude.run("Hi.")), claude.messages.size.to_s], ["", "1"], "Claude"
+  other = Agent.new(gpt(fake))
+  assert_eq [show(other.run("Hi.")), other.messages.size.to_s], ["", "1"], "another"
+end
+
+# A tool that fails without a word still says that it failed: Claude refuses an empty failure.
+mute = Tool.new("mute", "Fails", %({"type":"object","properties":{}}), ->(args : Any) : ToolError { ToolError.new("") })
+with_fake([asks("mute", ["{}"]), said("oh")]) do |fake|
+  Agent.new(gpt(fake), "", [mute]).run("go")
+  assert_eq fake.bodies[1]["messages"][2]["content"].as_s, "Error: the tool failed", "a reason"
+end
+
+# Arguments that broke off are not taken for none, whoever reads the conversation later.
+broken = events(%({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"pay","input":{}}}|{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"to\\": \\"An"}}|{"type":"content_block_stop","index":0}|{"type":"message_delta","delta":{"stop_reason":"tool_use"}}|{"type":"message_stop"}).split('|'))
+paid.clear
+with_fake([broken, said("oh")]) do |fake|
+  agent = Agent.new(Claude.new(key: "k", base_url: fake.url), "", [pay]).thread("cut", store).or_panic
+  agent.hold = ->(call : ToolCall) : Bool { true }
+  agent.run("Pay.")
+  assert !agent.messages[1]["content"][0]["input"].as_h?.nil?, "Claude takes an object alone"
+  later = Agent.new(gpt(fake), "", [pay]).thread("cut", store).or_panic
+  assert_eq later.pending.map(&.text), [%({"to": "An)], "what it wrote"
+  later.resume { |call| nil }
+  assert fake.bodies[1]["messages"][2]["content"].as_s.starts_with?("Error: the arguments are not valid JSON"), "told so"
+end
+
+# A turn that Claude paused is not the end of a run.
+paused = events(%({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}|{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me look."}}|{"type":"content_block_stop","index":0}|{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}|{"type":"message_stop"}).split('|'))
+with_fake([paused, thought]) do |fake|
+  agent = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("pause", store).or_panic
+  agent.max_steps = 1
+  assert_eq show(agent.run("Look.")), "max_steps", "one step"
+  later = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("pause", store).or_panic
+  assert_eq show(later.resume), "Hi.", "goes on"
+end
+
+# Two servers that speak the same API are still two providers: ids and extra fields stay behind.
+with_fake([asks("pay", [%({"to":"Ann"})]), said("ok")]) do |first|
+  with_fake([said("Bye.")]) do |second|
+    Agent.new(gpt(first), "", [pay]).thread("move", store).or_panic.run("Pay Ann.")
+    Agent.new(gpt(second), "", [pay]).thread("move", store).or_panic.run("Bye.")
+    assert_eq second.bodies[0]["messages"][1]["tool_calls"][0]["id"].as_s, "call00000", "translated"
+  end
 end
 
 clear(folder)

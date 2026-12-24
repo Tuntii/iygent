@@ -44,6 +44,8 @@ pub class Index
   @pieces : Array(Piece) = [] of Piece
   @store : Store? = nil
   @id : String = ""
+  # Whether the store lacks the last change.
+  @unsaved : Bool = false
 
   # *model* is one made for embeddings. Texts are searched in pieces of *size* bytes at most, each
   # starting with the last *overlap* bytes of the one before.
@@ -80,7 +82,7 @@ pub class Index
       changed << id
       pieces.each { |piece| fresh << {id, piece} }
     end
-    return nil if changed.empty?
+    return @unsaved ? save : nil if changed.empty?
     vectors = @model.embed(fresh.map { |piece| piece[1] })!
     @pieces = @pieces.reject { |piece| changed.includes?(piece.id) }
     fresh.each_with_index { |piece, index| @pieces << Piece.new(piece[0], piece[1], unit(vectors[index])) }
@@ -187,6 +189,7 @@ pub class Index
       Any.new({"id" => Any.new(piece.id), "text" => Any.new(piece.text), "vector" => Any.new(piece.vector.map { |number| Any.new(number.round(6)) })})
     end
     failed = store.put(@id, Any.new({"model" => Any.new(made_with), "pieces" => Any.new(pieces)}).to_json)
+    @unsaved = !failed.nil?
     failed.nil? ? nil : ModelError.new("store", failed.message)
   end
 end

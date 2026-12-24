@@ -322,13 +322,19 @@ end
 class Local
   @command : String
   @args : Array(String)
-  @env : Hash(String, String?) = {} of String => String?
+  @env : Hash(String, String)
   @child : ChildProcess? = nil
   @busy : Bool = false
 
-  def initialize(@command : String, @args : Array(String), env : Hash(String, String))
-    ENV.keys.each { |name| @env[name] = nil unless PASSED.includes?(name.upcase) }
-    env.each { |name, value| @env[name] = value }
+  def initialize(@command : String, @args : Array(String), @env : Hash(String, String))
+  end
+
+  # nil takes a variable out. Made for every start: this program may have set more since the last.
+  private def seen : Hash(String, String?)
+    seen = {} of String => String?
+    ENV.keys.each { |name| seen[name] = nil unless PASSED.includes?(name.upcase) }
+    @env.each { |name, value| seen[name] = value }
+    seen
   end
 
   def running? : Bool
@@ -355,7 +361,7 @@ class Local
   def ask(text : String, wait : Int32, id : Int32) : Any | McpError
     unless running?
       stop
-      child = Process.spawn(@command, @args, input: Redirect::Pipe, output: Redirect::Pipe, env: @env)
+      child = Process.spawn(@command, @args, input: Redirect::Pipe, output: Redirect::Pipe, env: seen)
       return McpError.new(child.message, -1) if child.is_a?(ProcessError)
       @child = child
     end
