@@ -147,6 +147,7 @@ class ClaudeReply < Reply
       count(value_at(data, "message", "usage"))
     when "content_block_start"
       block = value_at(data, "content_block")
+      hand_over if text_at(block, "type") == "fallback"
       @blocks << ((block.nil? ? nil : block.as_h?) || {} of String => Any)
       @grown = String::Builder.new
     when "content_block_delta"
@@ -177,6 +178,11 @@ class ClaudeReply < Reply
       @grown << (text_at(delta, "thinking") || "")
     when "input_json_delta"
       @grown << (text_at(delta, "partial_json") || "")
+    when "compaction_delta"
+      # The server's summary of the conversation, in one piece.
+      if summary = delta["content"]?
+        @blocks[@blocks.size - 1]["content"] = summary
+      end
     when "signature_delta"
       if signature = delta["signature"]?
         @blocks[@blocks.size - 1]["signature"] = signature
@@ -187,6 +193,18 @@ class ClaudeReply < Reply
         block["citations"] = Any.new(list_at(Any.new(block), "citations") + [citation])
       end
     end
+  end
+
+  # The server passed the turn on to another model. What the first one thought and the calls it left
+  # open are refused when they come back; its words and finished searches stay.
+  private def hand_over : Nil
+    finished = @blocks.map { |block| text_at(Any.new(block), "tool_use_id") }
+    @blocks = @blocks.reject do |block|
+      type = text_at(Any.new(block), "type") || ""
+      ["thinking", "redacted_thinking", "connector_text", "tool_use"].includes?(type) ||
+        (type == "server_tool_use" && !finished.includes?(text_at(Any.new(block), "id")))
+    end
+    @calls.clear
   end
 
   private def close : Nil
