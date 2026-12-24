@@ -31,6 +31,7 @@ pub import iygent/chat_completions
 pub import iygent/agents
 pub import iygent/mcp
 pub import iygent/providers
+pub import iygent/fallbacks
 
 pub alias Agent = ::Iygent::Agents::Agent
 pub alias Claude = ::Iygent::Anthropic::Claude
@@ -39,7 +40,10 @@ pub alias Model = ::Iygent::Models::Model
 pub alias ModelError = ::Iygent::Models::ModelError
 pub alias ToolCall = ::Iygent::Models::ToolCall
 pub alias Usage = ::Iygent::Models::Usage
-pub alias Image = ::Iygent::Tools::Image
+pub alias Fallback = ::Iygent::Fallbacks::Fallback
+pub alias Media = ::Iygent::Tools::Media
+pub alias Image = ::Iygent::Tools::Media
+pub alias Message = ::Iygent::Models::Message
 pub alias McpError = ::Iygent::Mcp::McpError
 pub alias McpServer = ::Iygent::Mcp::McpServer
 pub alias Provider = ::Iygent::Providers::Provider

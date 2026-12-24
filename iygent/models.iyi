@@ -10,8 +10,8 @@ import std/json::{JSON, Any}
 import std/http::{HTTP, HTTPError, Response}
 import std/socket::{SocketError}
 import std/sse::{EventParser}
-import iygent/read::{int_at, text_at, value_at}
-import iygent/tools::{Image, Tool}
+import iygent/read::{int_at, list_at, text_at, value_at}
+import iygent/tools::{Media, Tool}
 
 # A tool the model asked for. *args* is nil when what it wrote is not JSON; *text* is what it wrote.
 pub struct ToolCall
@@ -29,9 +29,76 @@ pub struct ToolResult
   getter id : String
   getter text : String
   getter failed : Bool
-  getter images : Array(Image)
+  getter images : Array(Media)
 
-  def initialize(@id : String, @text : String, @failed : Bool, @images : Array(Image) = [] of Image)
+  def initialize(@id : String, @text : String, @failed : Bool, @images : Array(Media) = [] of Media)
+  end
+end
+
+# A message as any provider could have said it: words, files, calls and results, without the
+# thinking and the fields only its own provider reads. *role* is "user" or "assistant".
+pub struct Message
+  getter role : String
+  getter text : String
+  getter files : Array(Media)
+  getter calls : Array(ToolCall)
+  getter results : Array(ToolResult)
+
+  def initialize(@role : String, @text : String, @files : Array(Media), @calls : Array(ToolCall), @results : Array(ToolResult))
+  end
+
+  # A conversation in Claude's JSON or in Chat Completions'. Results that came together are together.
+  def self.list(messages : Array(Any)) : Array(Message)
+    list = [] of Message
+    messages.each do |message|
+      one = read(message)
+      last = list[list.size - 1]?
+      if last && one.text.empty? && !one.results.empty? && !last.results.empty?
+        last.results.concat(one.results)
+      else
+        list << one
+      end
+    end
+    list
+  end
+
+  def self.read(message : Any) : Message
+    role = text_at(message, "role") == "assistant" ? "assistant" : "user"
+    texts = [] of String
+    files = [] of Media
+    calls = [] of ToolCall
+    results = [] of ToolResult
+    if words = text_at(message, "content")
+      texts << words
+    end
+    list_at(message, "content").each do |part|
+      case text_at(part, "type")
+      when "text"
+        texts << (text_at(part, "text") || "")
+      when "image", "document"
+        files << Media.new(text_at(part, "source", "media_type") || "", text_at(part, "source", "data") || "", text_at(part, "title") || "")
+      when "image_url", "file"
+        type, _, data = (text_at(part, "image_url", "url") || text_at(part, "file", "file_data") || "").partition(";base64,")
+        files << Media.new(type.starts_with?("data:") ? type[5, type.bytesize] : type, data, text_at(part, "file", "filename") || "")
+      when "tool_use"
+        calls << ToolCall.new(text_at(part, "id") || "", text_at(part, "name") || "", (value_at(part, "input") || Any.new({} of String => Any)).to_json)
+      when "tool_result"
+        inside = read(part)
+        failed = value_at(part, "is_error")
+        results << ToolResult.new(text_at(part, "tool_use_id") || "", inside.text, failed.nil? ? false : failed.as_bool? || false, inside.files)
+      end
+    end
+    list_at(message, "tool_calls").each do |call|
+      calls << ToolCall.new(text_at(call, "id") || "", text_at(call, "function", "name") || "", text_at(call, "function", "arguments") || "")
+    end
+    # Claude cuts one text into blocks where a citation starts.
+    text = texts.join(role == "assistant" ? "" : "\n")
+    if id = text_at(message, "tool_call_id")
+      failed = text.starts_with?("Error: ")
+      results << ToolResult.new(id, failed ? text[7, text.bytesize] : text, failed)
+      text = ""
+    end
+    new(role, text, files, calls, results)
   end
 end
 
@@ -91,6 +158,13 @@ end
 impl Error for ModelError
 end
 
+# A call as Chat Completions writes it.
+pub def asked(call : ToolCall) : Hash(String, Any)
+  {"id" => Any.new(call.id), "type" => Any.new("function"), "function" => Any.new({
+    "name" => Any.new(call.name), "arguments" => Any.new(call.text.empty? ? "{}" : call.text),
+  })}
+end
+
 # Builds a reply out of a stream's events. A provider has one of its own.
 pub abstract class Reply
   # One event's data. Answers an error to give up.
@@ -124,6 +198,39 @@ pub abstract class Model
   abstract def user(text : String) : Any
   # What the tools answered: one message or several, by provider.
   abstract def results(results : Array(ToolResult)) : Array(Any)
+
+  def user(text : String, files : Array(Media)) : Any
+    raise "#{model} takes no files: its class has no `user(text, files)`" unless files.empty?
+    user(text)
+  end
+
+  # A message from a model, in this provider's JSON; here it is Chat Completions'.
+  def assistant(text : String, calls : Array(ToolCall)) : Any
+    fields = {"role" => Any.new("assistant"), "content" => text.empty? ? Any.new(nil) : Any.new(text)}
+    fields["tool_calls"] = Any.new(calls.map { |call| Any.new(asked(call)) }) unless calls.empty?
+    Any.new(fields)
+  end
+
+  # Another provider's conversation in this one's JSON. Every call gets a new id, of a form that all
+  # of them take: Mistral's are nine letters and digits.
+  def adopt(messages : Array(Any)) : Array(Any)
+    ids = {} of String => String
+    count = 0
+    adopted = [] of Any
+    Message.list(messages).each do |message|
+      calls = message.calls.map do |call|
+        ids[call.id] = "call#{count.to_s.rjust(5, '0')}"
+        count = count + 1
+        ToolCall.new(ids[call.id], call.name, call.text)
+      end
+      results = message.results.map { |result| ToolResult.new(ids[result.id]? || result.id, result.text, result.failed, result.images) }
+      adopted.concat(results(results)) unless results.empty?
+      # A turn that was thinking alone leaves nothing, and an empty message is refused.
+      next if message.text.empty? && message.files.empty? && calls.empty?
+      adopted << (message.role == "assistant" ? assistant(message.text, calls) : user(message.text, message.files))
+    end
+    adopted
+  end
 
   abstract def path : String
   # The variable the key is read from, for the error that says it is missing.

@@ -18,7 +18,7 @@ import std/json::{JSON, Any}
 import std/socket::{SocketError}
 import std/sse::{EventParser}
 import iygent/read::{int_at, list_at, text_at, value_at}
-import iygent/tools::{Image, Tool, ToolError, ToolOutput}
+import iygent/tools::{Media, Tool, ToolError, ToolOutput}
 
 NEW      = "2026-07-28"
 OLD      = "2025-11-25"
@@ -160,7 +160,7 @@ pub class McpServer
 
   private def read(result : Any) : String | ToolOutput | ToolError
     texts = [] of String
-    images = [] of Image
+    images = [] of Media
     list_at(result, "content").each do |part|
       type = text_at(part, "type") || "nothing"
       media = text_at(part, "mimeType") || ""
@@ -168,7 +168,7 @@ pub class McpServer
       if type == "text"
         texts << (text_at(part, "text") || "")
       elsif type == "image" && data && PICTURES.includes?(media)
-        images << Image.new(media, data)
+        images << Media.new(media, data)
       elsif type == "resource" && (text = text_at(part, "resource", "text"))
         texts << text
       else

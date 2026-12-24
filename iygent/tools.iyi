@@ -2,7 +2,10 @@
 
 module iygent/tools
 
+import std/base64::{Base64}
+import std/file::{File, IOError}
 import std/json::{JSON, Any}
+import std/mime::{MIME}
 import iygent/shapes::{Reader}
 
 # Why a tool could not do what it was asked. The model reads the message and may try again.
@@ -16,22 +19,33 @@ end
 impl Error for ToolError
 end
 
-# A picture for the model: *type* is its media type, *data* its bytes in base64. The provider takes
-# PNG, JPEG, GIF and WebP.
-pub struct Image
+# A picture or a PDF for the model: *type* is its media type, *data* its bytes in base64. Providers
+# take PNG, JPEG, GIF, WebP and PDF; send another file's text in the prompt.
+pub struct Media
   getter type : String
   getter data : String
+  getter name : String
 
-  def initialize(@type : String, @data : String)
+  def initialize(@type : String, @data : String, @name : String = "")
+  end
+
+  # The file at *path*, its type read off the name's ending.
+  def self.read(path : String) : Media | IOError
+    bytes = File.read?(path)!
+    new(MIME.from_extension?(File.extname(path)) || "application/octet-stream", Base64.encode(bytes), File.basename(path))
+  end
+
+  def url : String
+    "data:#{type};base64,#{data}"
   end
 end
 
 # What a tool answers when text is not enough.
 pub struct ToolOutput
   getter text : String
-  getter images : Array(Image)
+  getter images : Array(Media)
 
-  def initialize(@text : String, @images : Array(Image))
+  def initialize(@text : String, @images : Array(Media))
   end
 end
 

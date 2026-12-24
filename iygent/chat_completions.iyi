@@ -8,8 +8,8 @@ module iygent/chat_completions
 
 import std/json::{JSON, Any}
 import iygent/read::{int_at, list_at, text_at, value_at}
-import iygent/tools::{Tool}
-import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, Usage}
+import iygent/tools::{Media, Tool}
+import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, Usage, asked}
 
 pub class OpenAI < Model
   API        = "https://api.openai.com/v1"
@@ -45,6 +45,21 @@ pub class OpenAI < Model
     Any.new({"role" => Any.new("user"), "content" => Any.new(text)})
   end
 
+  def user(text : String, files : Array(Media)) : Any
+    return user(text) if files.empty?
+    parts = files.map { |file| part(file) }
+    parts << Any.new({"type" => Any.new("text"), "text" => Any.new(text)})
+    Any.new({"role" => Any.new("user"), "content" => Any.new(parts)})
+  end
+
+  private def part(file : Media) : Any
+    if file.type.starts_with?("image/")
+      return Any.new({"type" => Any.new("image_url"), "image_url" => Any.new({"url" => Any.new(file.url)})})
+    end
+    inside = {"filename" => Any.new(file.name.empty? ? "file" : file.name), "file_data" => Any.new(file.url)}
+    Any.new({"type" => Any.new("file"), "file" => Any.new(inside)})
+  end
+
   # A message per result, and no field for a failure: the text says so.
   def results(results : Array(ToolResult)) : Array(Any)
     messages = results.map do |result|
@@ -56,10 +71,7 @@ pub class OpenAI < Model
     results.each do |result|
       next if result.images.empty?
       parts << Any.new({"type" => Any.new("text"), "text" => Any.new("Pictures from tool call #{result.id}:")})
-      result.images.each do |image|
-        url = {"url" => Any.new("data:#{image.type};base64,#{image.data}")}
-        parts << Any.new({"type" => Any.new("image_url"), "image_url" => Any.new(url)})
-      end
+      result.images.each { |image| parts << part(image) }
     end
     messages << Any.new({"role" => Any.new("user"), "content" => Any.new(parts)}) unless parts.empty?
     messages
@@ -211,11 +223,7 @@ class OpenAIReply < Reply
     fields["reasoning_details"] = Any.new(@details.map { |detail| Any.new(detail) }) unless @details.empty?
     calls = @open.map { |call| ToolCall.new(call.id, call.name, call.text.to_s) }
     unless calls.empty?
-      fields["tool_calls"] = Any.new(calls.map_with_index { |call, index|
-        Any.new({"id" => Any.new(call.id), "type" => Any.new("function"), "function" => Any.new({
-          "name" => Any.new(call.name), "arguments" => Any.new(call.text.empty? ? "{}" : call.text),
-        })}.merge(@open[index].fields))
-      })
+      fields["tool_calls"] = Any.new(calls.map_with_index { |call, index| Any.new(asked(call).merge(@open[index].fields)) })
     end
     Turn.new(Any.new(fields), text, calls, stop, @usage)
   end

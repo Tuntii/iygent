@@ -1,0 +1,92 @@
+# Files in a prompt, a conversation read back whoever wrote it, and another provider taking over.
+
+module test/media_test
+
+import std/file::{File, IOError}
+import std/dir::{Dir}
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, Fallback, Image, Media, Message, Model, ModelError, OpenAI, Tool, ToolCall}
+import iygent/models::{ToolResult}
+import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
+
+def show(answer : String | ModelError) : String
+  answer.is_a?(ModelError) ? answer.kind : answer
+end
+
+# A file is read by its name's ending.
+path = File.join(Dir.tempdir, "iygent-media-test.pdf")
+File.write(path, "%PDF")
+pdf = Media.read(path).or_panic
+File.delete(path)
+assert_eq [pdf.type, pdf.data, pdf.name], ["application/pdf", "JVBERg==", "iygent-media-test.pdf"], "a file"
+assert Media.read(path).is_a?(IOError), "gone"
+picture = Image.new("image/png", "QUJD")
+
+# Each provider's way to say it: files first, then the words.
+with_fake([said("ok"), said("ok")]) do |fake|
+  agent = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url))
+  assert_eq show(agent.run("What is this?", [picture, pdf])), "ok", "answer"
+  assert_eq fake.bodies[0]["messages"][0]["content"].to_json, %([{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},{"type":"file","file":{"filename":"iygent-media-test.pdf","file_data":"data:application/pdf;base64,JVBERg=="}},{"type":"text","text":"What is this?"}]), "chat completions"
+  agent.run("And?")
+  assert_eq fake.bodies[1]["messages"][2]["content"].as_s, "And?", "plain text stays plain"
+end
+claude = Claude.new(key: "k")
+assert_eq claude.user("Read.", [picture, pdf])["content"].to_json, %([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="},"title":"iygent-media-test.pdf"},{"type":"text","text":"Read."}]), "claude"
+
+# One reading for both: the same conversation in each provider's JSON says the same.
+def told(message : Message) : String
+  calls = message.calls.map { |call| "#{call.name}(#{call.text})" }
+  results = message.results.map { |result| "#{result.failed ? "!" : ""}#{result.text}+#{result.images.size}" }
+  "#{message.role}|#{message.text}|#{message.files.map(&.type).join(",")}|#{calls.join(",")}|#{results.join(",")}"
+end
+
+def conversation(model : Model, files : Array(Media)) : Array(Any)
+  messages = [model.user("Look.", files), model.assistant("On it.", [ToolCall.new("a", "see", %({"x":1})), ToolCall.new("b", "see", "")])]
+  messages + model.results([ToolResult.new("a", "seen", false), ToolResult.new("b", "blind", true)]) + [model.assistant("Done.", [] of ToolCall)]
+end
+
+openai = OpenAI.new("m", key: "k")
+lines = ["user|Look.|image/png,application/pdf||", "assistant|On it.||see({\"x\":1}),see({})|", "user||||seen+0,!blind+0", "assistant|Done.|||"]
+assert_eq Message.list(conversation(claude, [picture, pdf])).map { |message| told(message) }, lines, "Claude's"
+assert_eq Message.list(conversation(openai, [picture, pdf])).map { |message| told(message) }, lines, "Chat Completions'"
+assert_eq openai.adopt(conversation(claude, [picture])).size, 5, "from Claude: a message per result"
+moved = claude.adopt(conversation(openai, [picture]))
+assert_eq moved.size, 4, "to Claude: the results in one"
+assert_eq moved[1]["content"][1]["id"].as_s, "call00000", "an id every provider takes"
+assert_eq moved[2]["content"][0]["tool_use_id"].as_s, "call00000", "the same in the result"
+shot = openai.results([ToolResult.new("a", "here", false, [picture]), ToolResult.new("b", "", false, [picture])])
+assert_eq Message.list(shot).map { |message| told(message) }, ["user||||here+0,+0", "user|Pictures from tool call a:\nPictures from tool call b:|image/png,image/png||"], "pictures stay beside their results"
+
+# Another provider takes a turn that the first one failed, and the first goes on from it.
+def claude_says(text : String) : Answer
+  events(%({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}|{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":#{JSON.to_json(text)}}}|{"type":"content_block_stop","index":0}|{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}|{"type":"message_stop"}).split('|'))
+end
+
+look = Tool.new("look", "Looks", %({"type":"object","properties":{}}), ->(args : Any) : String { "seen" })
+down = Answer.new(500, %({"type":"error","error":{"type":"api_error","message":"down"}}))
+with_fake([down, claude_says("Back.")]) do |first|
+  with_fake([asks("look", ["{}"])]) do |second|
+    claude = Claude.new(key: "k", base_url: first.url)
+    claude.retries = 0
+    agent = Agent.new(Fallback.new([claude, OpenAI.new("m", key: "k", base_url: second.url)] of Model), "", [look])
+    assert_eq show(agent.run("Look.", [picture])), "Back.", "the answer"
+    assert_eq second.bodies[0]["messages"][0]["content"][0]["type"].as_s, "image_url", "the prompt in the second one's JSON"
+    sent = first.bodies[1]["messages"]
+    assert_eq sent[1]["content"].to_json, %([{"type":"tool_use","id":"0","name":"look","input":{}}]), "its call in the first one's"
+    assert_eq sent[2]["content"][0]["content"].as_s, "seen", "and the result"
+  end
+end
+
+# What is not the provider's failure stays the answer.
+refused = events([%({"choices":[{"delta":{"refusal":"no"},"finish_reason":"stop"}]})])
+half = events([%({"choices":[{"delta":{"content":"ha"},"finish_reason":null}]})])
+with_fake([refused, half, Answer.new(401, "{}")]) do |first|
+  with_fake([said("other")]) do |second|
+    both = Fallback.new([OpenAI.new("a", key: "k", base_url: first.url), OpenAI.new("b", key: "k", base_url: second.url)] of Model)
+    assert_eq show(Agent.new(both).run("hi")), "refusal", "a refusal"
+    assert_eq show(Agent.new(both).run("hi")), "network", "an answer broken off"
+    assert_eq second.bodies.size, 0, "nobody else was asked"
+    assert_eq show(Agent.new(both).run("hi")), "other", "a bad key"
+  end
+end
+puts "media ok"

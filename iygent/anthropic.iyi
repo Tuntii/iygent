@@ -10,7 +10,7 @@ module iygent/anthropic
 
 import std/json::{JSON, Any}
 import iygent/read::{int_at, list_at, text_at, value_at}
-import iygent/tools::{Tool}
+import iygent/tools::{Media, Tool}
 import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, Usage}
 
 pub class Claude < Model
@@ -52,6 +52,33 @@ pub class Claude < Model
     Any.new({"role" => Any.new("user"), "content" => Any.new(text)})
   end
 
+  # Files come before the words about them, as Anthropic advises.
+  def user(text : String, files : Array(Media)) : Any
+    return user(text) if files.empty?
+    Any.new({"role" => Any.new("user"), "content" => Any.new(files.map { |file| part(file) } + [words(text)])})
+  end
+
+  def assistant(text : String, calls : Array(ToolCall)) : Any
+    blocks = text.empty? ? [] of Any : [words(text)]
+    calls.each do |call|
+      args = call.args
+      input = args && args.as_h? ? args : Any.new({} of String => Any)
+      blocks << Any.new({"type" => Any.new("tool_use"), "id" => Any.new(call.id), "name" => Any.new(call.name), "input" => input})
+    end
+    Any.new({"role" => Any.new("assistant"), "content" => Any.new(blocks)})
+  end
+
+  private def words(text : String) : Any
+    Any.new({"type" => Any.new("text"), "text" => Any.new(text)})
+  end
+
+  private def part(file : Media) : Any
+    source = {"type" => Any.new("base64"), "media_type" => Any.new(file.type), "data" => Any.new(file.data)}
+    block = {"type" => Any.new(file.type.starts_with?("image/") ? "image" : "document"), "source" => Any.new(source)}
+    block["title"] = Any.new(file.name) unless file.name.empty? || file.type.starts_with?("image/")
+    Any.new(block)
+  end
+
   # Every result in one message: apart, they teach the model to stop calling tools together.
   def results(results : Array(ToolResult)) : Array(Any)
     blocks = results.map do |result|
@@ -67,13 +94,9 @@ pub class Claude < Model
 
   private def content(result : ToolResult) : Any
     return Any.new(result.text) if result.images.empty?
-    parts = result.images.map do |image|
-      source = {"type" => Any.new("base64"), "media_type" => Any.new(image.type), "data" => Any.new(image.data)}
-      Any.new({"type" => Any.new("image"), "source" => Any.new(source)})
-    end
+    parts = result.images.map { |image| part(image) }
     # An empty text block is refused.
-    parts = [Any.new({"type" => Any.new("text"), "text" => Any.new(result.text)})] + parts unless result.text.empty?
-    Any.new(parts)
+    Any.new(result.text.empty? ? parts : [words(result.text)] + parts)
   end
 
   def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)

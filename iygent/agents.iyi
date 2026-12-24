@@ -13,7 +13,7 @@ import std/json::{JSON, Any}
 import iygent/read::{text_at}
 import iygent/models::{Model, ModelError, Stop, ToolCall, ToolResult, Turn, Usage}
 import iygent/shapes::{Reader, object_in}
-import iygent/tools::{Tool, ToolError, ToolOutput}
+import iygent/tools::{Media, Tool, ToolError, ToolOutput}
 
 pub class Agent
   getter model : Model
@@ -33,22 +33,23 @@ pub class Agent
   def initialize(@model : Model, @system : String = "", @tools : Array(Tool) = [] of Tool)
   end
 
-  def run(prompt : String) : String | ModelError
-    run(prompt) { |text| nil }
+  # Pictures and PDFs in *files* go along with the prompt.
+  def run(prompt : String, files : Array(Media) = [] of Media) : String | ModelError
+    run(prompt, files) { |text| nil }
   end
 
   # The block gets the text as the model writes it.
-  def run(prompt : String, &block : String -> Nil) : String | ModelError
-    say(prompt)
+  def run(prompt : String, files : Array(Media) = [] of Media, &block : String -> Nil) : String | ModelError
+    say(prompt, files)
     advance(block)
   end
 
   # Asks for a value of *type*, a type with `derive shape`: `agent.ask("Read this: ...", Invoice)`.
   # An answer that does not fit goes back to the model with the reason, twice at most; the error is
   # then of kind `bad_answer`.
-  def ask(prompt : String, type : T.class) : T | ModelError forall T
+  def ask(prompt : String, type : T.class, files : Array(Media) = [] of Media) : T | ModelError forall T
     problem = ""
-    say(prompt)
+    say(prompt, files)
     3.times do
       say("That answer does not fit: #{problem}. Answer again with the whole JSON object and nothing else.") unless problem.empty?
       answer = advance(->(text : String) : Nil { nil }, T.json_schema)
@@ -65,9 +66,9 @@ pub class Agent
     ModelError.new("bad_answer", problem.empty? ? "the model could not keep to the schema" : problem)
   end
 
-  private def say(prompt : String) : Nil
+  private def say(prompt : String, files : Array(Media) = [] of Media) : Nil
     @prompted = @messages.size
-    @messages << @model.user(prompt)
+    @messages << @model.user(prompt, files)
   end
 
   # Lets the model take turns until it is done.
