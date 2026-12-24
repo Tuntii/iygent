@@ -1,0 +1,123 @@
+# MCP servers that the program runs itself: iyi's own, and a copy of this program that behaves badly.
+
+module test/local_mcp_test
+
+import std/env::{ENV}
+import std/file::{File}
+import std/dir::{Dir}
+import std/json::{JSON, Any}
+import std/process::{Process}
+import iygent::{Agent, McpError, McpServer, OpenAI, ToolError, ToolOutput}
+import iygent/testing::{asks, said, with_fake}
+
+# The server's side. *mode* is what is wrong with it.
+def serve(mode : String) : Nil
+  modern = mode != "old"
+  while line = STDIN.read_line(chomp: true)
+    message = JSON.parse(line)
+    id = (message["id"]? || Any.new(nil)).to_json
+    method = message["method"].as_s
+    puts "a line of its log" if mode == "chatty"
+    # Older ones may not live through a question that comes before the handshake.
+    exit 1 if method == "server/discover" && !modern
+    result = case method
+             when "server/discover" then %({"supportedVersions":["2026-07-28"],"instructions":"Be kind."})
+             when "initialize"      then %({"protocolVersion":"2025-11-25","capabilities":{},"instructions":"Old."})
+             when "tools/list"      then %({"tools":[{"name":"echo","description":"Says it","inputSchema":{"type":"object","properties":{"r":{"type":"string","x-mcp-header":"R"}}}},{"name":"env","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}},{"name":"hang","inputSchema":{"type":"object"}}]})
+             when "tools/call"      then use(message["params"], modern)
+             else                        ""
+             end
+    puts %({"jsonrpc":"2.0","id":#{id},"result":#{result}}) unless result.empty?
+    stdout.flush
+  end
+end
+
+def use(params : Any, modern : Bool) : String
+  case params["name"].as_s
+  when "die"  then exit 1
+  when "hang" then sleep(60_000)
+  when "env"
+    names = ["IYGENT_SECRET", "IYGENT_GIVEN"].map { |name| "#{name}=#{Program.env(name) || "none"}" }
+    return %({"content":[{"type":"text","text":#{JSON.to_json(names.join(" "))}}]})
+  end
+  unless modern
+    # An older server may ask whether the client is alive before it goes on.
+    puts %({"jsonrpc":"2.0","id":"p","method":"ping"})
+    puts %({"jsonrpc":"2.0","id":"q","method":"roots/list"})
+    stdout.flush
+    answers = [STDIN.read_line(chomp: true) || "", STDIN.read_line(chomp: true) || ""]
+    return %({"content":[{"type":"text","text":#{JSON.to_json(answers.join("\n"))}}]})
+  end
+  %({"content":[{"type":"text","text":#{JSON.to_json(params["arguments"].to_json)}}]})
+end
+
+if mode = Program.args[0]?
+  serve(mode)
+  exit 0
+end
+
+def start(mode : String, env : Hash(String, String) = {} of String => String) : McpServer
+  server = McpServer.spawn(Process.executable || "", [mode], env)
+  raise server.message if server.is_a?(McpError)
+  server
+end
+
+def ask(server : McpServer, name : String, args : String) : String
+  tool = server.tools.find { |one| one.name == name }
+  raise "no tool #{name}" if tool.nil?
+  case answer = tool.run(JSON.parse(args))
+  in String     then answer
+  in ToolOutput then answer.text
+  in ToolError  then "error: " + answer.message
+  end
+end
+
+# iyi's own server, as a program would use it.
+file = File.join(Dir.tempdir, "iygent_local_mcp.iyi")
+File.write(file, "module iygent_local_mcp\n\nputs 1 + nil\n")
+iyi = McpServer.spawn("iyi", ["mcp"], prefix: "iyi_").or_panic
+assert iyi.tools.map(&.name).includes?("iyi_check"), "its tools"
+assert ask(iyi, "iyi_check", %({"file":#{JSON.to_json(file)}})).includes?("Nil"), "the compiler's answer"
+iyi.close
+File.delete(file)
+
+# A newer server, with a word of its log between the answers.
+server = start("chatty")
+assert_eq [server.instructions, server.tools.map(&.name).join(" ")], ["Be kind.", "echo env die hang"], "the list, and arguments that only HTTP has in headers"
+assert_eq ask(server, "echo", %({"r":"a\\nb"})), %({"r":"a\\nb"}), "a call"
+
+# Calls of one turn, each with its own answer.
+with_fake([asks("echo", [%({"n":1}), %({"n":2}), %({"n":3})]), said("done")]) do |fake|
+  agent = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url), "", server.tools)
+  assert_eq agent.run("go"), "done", "answer"
+  assert_eq fake.bodies[1]["messages"].as_a.last(3).map { |message| message["content"].as_s }, [%({"n":1}), %({"n":2}), %({"n":3})], "in order"
+end
+
+# One that dies or hangs costs that call alone: the next one starts it again.
+assert_eq ask(server, "die", "{}"), "error: the server ended without an answer", "it died"
+assert_eq ask(server, "echo", "{}"), "{}", "and is back"
+server.patience = 300
+assert_eq ask(server, "hang", "{}"), "error: no answer in 300 ms, so the server was stopped", "it hung"
+assert_eq ask(server, "echo", "{}"), "{}", "and is back"
+server.close
+assert_eq ask(server, "echo", "{}"), "{}", "a call after `close` starts it too"
+server.close
+
+# An older server that ends at the first question, and asks some of its own.
+old = start("old")
+assert_eq old.instructions, "Old.", "greeted"
+answers = ask(old, "echo", "{}").split('\n')
+assert_eq answers, [%({"jsonrpc":"2.0","id":"p","result":{}}), %({"jsonrpc":"2.0","id":"q","error":{"code":-32601,"message":"not supported"}})], "answered"
+assert_eq ask(old, "die", "{}"), "error: the server ended without an answer", "it died"
+assert ask(old, "echo", "{}").includes?("ping") == false, "greeted again"
+old.close
+
+# It sees no variable that it was not given.
+ENV["IYGENT_SECRET"] = "s3cret"
+given = start("new", {"IYGENT_GIVEN" => "yes"})
+assert_eq ask(given, "env", "{}"), "IYGENT_SECRET=none IYGENT_GIVEN=yes", "the environment"
+given.close
+
+missing = McpServer.spawn("iygent-no-such-program")
+assert missing.is_a?(McpError) && missing.message.includes?("iygent-no-such-program"), "no such program"
+puts "local mcp ok"

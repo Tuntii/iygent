@@ -1,20 +1,23 @@
-# Tools from an MCP server, over Streamable HTTP.
+# Tools from an MCP server, over Streamable HTTP or from a program that this one runs.
 #
 #     server = McpServer.connect("http://localhost:3101/mcp", {"Authorization" => "Bearer ..."})
+#     server = McpServer.spawn("uvx", ["mcp-server-git"])
 #     agent = Agent.new(Claude.new, server.instructions, server.tools) if server.is_a?(McpServer)
 #
 # It speaks protocol 2026-07-28, and to a server that does not know that one the older protocol with
 # its handshake and session. What a server says about its tools is its own claim: put a guard on an
 # agent that uses one you do not run yourself.
 #
-# shortcut: tools alone, over HTTP. No stdio servers, resources, prompts or sign-in, and an older
-# server's `ping` in the middle of a call is not answered; add each when a program needs it.
+# shortcut: tools alone. No resources, prompts or sign-in, and over HTTP an older server's `ping` in
+# the middle of a call is not answered; add each when a program needs it.
 
 module iygent/mcp
 
 import std/base64::{Base64}
+import std/env::{ENV}
 import std/http::{HTTP, HTTPError, Response}
 import std/json::{JSON, Any}
+import std/process::{ChildInputClosed, ChildProcess, Process, ProcessError, Redirect}
 import std/socket::{SocketError}
 import std/sse::{EventParser}
 import iygent/read::{int_at, list_at, text_at, value_at}
@@ -24,7 +27,13 @@ NEW      = "2026-07-28"
 OLD      = "2025-11-25"
 START_MS = 30_000
 # A tool may be silent for as long as it works.
-CALL_MS  = 600_000
+CALL_MS = 600_000
+# A program may have to be downloaded before it starts, and an older one may never answer the first
+# question.
+PROBE_MS = 10_000
+LOCAL_MS = 60_000
+# What a program needs to run, as the official SDKs have it. Anything else may be a secret.
+PASSED   = ["APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "USERNAME", "USERPROFILE", "WINDIR", "HOME", "LOGNAME", "SHELL", "TERM", "USER"]
 PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 # *status* is the HTTP status, 0 for an error in a 200 and -1 when no answer came.
@@ -45,6 +54,8 @@ pub class McpServer
   getter tools : Array(Tool) = [] of Tool
   # The tools left out, each with the reason.
   getter skipped : Array(String) = [] of String
+  # How long a tool may be silent, in milliseconds.
+  property patience : Int32 = CALL_MS
   @url : String
   @headers : Hash(String, String)
   @old : Bool = false
@@ -59,29 +70,49 @@ pub class McpServer
     server.start(prefix) || server
   end
 
-  def initialize(@url : String, @headers : Hash(String, String))
+  # Runs *command* as a server and reads its list of tools. It sees the variables a program needs to
+  # run and those in *env*, and no others: a key of yours reaches it only when you pass it on. What
+  # it writes to its error output goes to yours. `close` ends it.
+  #
+  # `npx` is a script on Windows, which only `cmd` runs: `spawn("cmd", ["/c", "npx", "-y", "NAME"])`.
+  def self.spawn(command : String, args : Array(String) = [] of String, env : Hash(String, String) = {} of String => String, prefix : String = "") : McpServer | McpError
+    server = new("", {} of String => String, Local.new(command, args, env))
+    problem = server.start(prefix)
+    return server if problem.nil?
+    server.close
+    problem
+  end
+
+  def initialize(@url : String, @headers : Hash(String, String), @local : Local? = nil)
   end
 
   protected def start(prefix : String) : McpError?
-    nothing = {} of String => Any
-    found = request("server/discover", nothing, START_MS)
-    if found.is_a?(McpError)
-      # Neither a missing server nor a wrong token is a sign of an old one.
-      return found if found.status == -1 || found.status == 401 || found.status == 403
-      @old = true
-    else
-      @instructions = text_at(found, "instructions") || ""
-      @old = !list_at(found, "supportedVersions").any? { |version| version.as_s? == NEW }
-    end
-    if @old
+    problem = discover
+    # Neither a missing server nor a wrong token is a sign of an old one; silence from a program is.
+    return problem if problem && @local.nil? && [-1, 401, 403].includes?(problem.status)
+    if problem || @old
       problem = greet
+      # A newer one that was slow to start missed the question and refuses the handshake.
+      problem = discover if problem && @local
       return problem if problem
     end
     list(prefix)
   end
 
-  # Ends an older server's session; a newer one has none.
+  private def discover : McpError?
+    @old = false
+    found = request("server/discover", {} of String => Any, @local ? PROBE_MS : START_MS)
+    return found if found.is_a?(McpError)
+    @instructions = text_at(found, "instructions") || ""
+    @old = !list_at(found, "supportedVersions").any? { |version| version.as_s? == NEW }
+    nil
+  end
+
+  # Ends a program that `spawn` started, or an older server's session; a newer one has none.
   def close : Nil
+    if local = @local
+      local.stop
+    end
     return if @session.empty?
     HTTP.open("DELETE", @url, headers("", ""), "", redirects: 0, timeout_ms: START_MS) { |response| response.status }
     @session = ""
@@ -89,12 +120,13 @@ pub class McpServer
 
   # The older protocol's handshake.
   private def greet : McpError?
+    @old = true
     @session = ""
     hello = request("initialize", {
       "protocolVersion" => Any.new(OLD),
       "capabilities"    => Any.new({} of String => Any),
       "clientInfo"      => client,
-    }, START_MS)
+    }, @local ? LOCAL_MS : START_MS)
     return hello if hello.is_a?(McpError)
     @version = text_at(hello, "protocolVersion") || OLD
     @instructions = text_at(hello, "instructions") || ""
@@ -132,7 +164,7 @@ pub class McpServer
       @skipped << "#{name}: the name is longer than 64 characters"
     elsif @tools.any? { |other| other.name == shown }
       @skipped << "#{name}: another tool is called #{shown}"
-    elsif schema.to_json.includes?("\"x-mcp-header\"")
+    elsif @local.nil? && schema.to_json.includes?("\"x-mcp-header\"")
       # shortcut: such an argument must also be sent as a header; write that when a server needs it.
       @skipped << "#{name}: it wants arguments in HTTP headers"
     else
@@ -143,22 +175,29 @@ pub class McpServer
   private def call(name : String, args : Any) : String | ToolOutput | ToolError
     return ToolError.new("the arguments must be a JSON object") if args.as_h?.nil?
     params = {"name" => Any.new(name), "arguments" => args}
+    if local = @local
+      result = local.alone do
+        # It ended since the last call. A newer one knows all it needs from the call itself.
+        problem = @old && !local.running? ? greet : nil
+        problem || request("tools/call", params, @patience)
+      end
+      return result.is_a?(McpError) ? ToolError.new(result.message) : read(result)
+    end
     session = @session
-    result = request("tools/call", params, CALL_MS)
+    result = request("tools/call", params, @patience)
     if result.is_a?(McpError) && result.status == 404 && !session.empty?
       # The server forgot the session, so it did not run the call either. Another call may have
       # started the new one already.
       problem = session == @session ? greet : nil
       return ToolError.new(problem.message) if problem
-      result = request("tools/call", params, CALL_MS)
+      result = request("tools/call", params, @patience)
     end
-    return ToolError.new(result.message) if result.is_a?(McpError)
-    kind = text_at(result, "resultType") || "complete"
-    return ToolError.new("the server answered '#{kind}', which this client cannot go on from") unless kind == "complete"
-    read(result)
+    result.is_a?(McpError) ? ToolError.new(result.message) : read(result)
   end
 
   private def read(result : Any) : String | ToolOutput | ToolError
+    kind = text_at(result, "resultType") || "complete"
+    return ToolError.new("the server answered '#{kind}', which this client cannot go on from") unless kind == "complete"
     texts = [] of String
     images = [] of Media
     list_at(result, "content").each do |part|
@@ -226,6 +265,9 @@ pub class McpServer
   # Sends *message* and waits for the answer to *id*; 0 waits for none. No redirects: they would
   # take the caller's token along.
   private def post(message : Hash(String, Any), headers : Hash(String, String), wait : Int32, id : Int32) : Any | McpError
+    if local = @local
+      return local.ask(Any.new(message).to_json, wait, id)
+    end
     result = HTTP.open("POST", @url, headers, Any.new(message).to_json, redirects: 0, timeout_ms: wait) do |response|
       if text_at(Any.new(message), "method") == "initialize"
         @session = response.header("mcp-session-id") || ""
@@ -263,11 +305,115 @@ pub class McpServer
       end
     end
   end
+end
 
-  # What *message* answers to the request *id*; nil when it is about something else.
-  private def answer(message : Any?, id : Int32) : Any | McpError | Nil
-    return nil if message.nil? || int_at(message, "id") != id
-    return McpError.new(text_at(message, "error", "message") || "an error without a message") if value_at(message, "error")
-    value_at(message, "result")
+# What *message* answers to the request *id*; nil when it is about something else.
+def answer(message : Any?, id : Int32) : Any | McpError | Nil
+  return nil if message.nil? || int_at(message, "id") != id
+  return McpError.new(text_at(message, "error", "message") || "an error without a message") if value_at(message, "error")
+  value_at(message, "result")
+end
+
+# A server that this program runs: a JSON text per line, on its input and its output. It is started
+# with the first question, and again after it ended.
+#
+# shortcut: one question at a time, since all answers share one pipe; take them apart by their ids
+# when a server's tools are slow and called together.
+class Local
+  @command : String
+  @args : Array(String)
+  @env : Hash(String, String?) = {} of String => String?
+  @child : ChildProcess? = nil
+  @busy : Bool = false
+
+  def initialize(@command : String, @args : Array(String), env : Hash(String, String))
+    ENV.keys.each { |name| @env[name] = nil unless PASSED.includes?(name.upcase) }
+    env.each { |name, value| @env[name] = value }
+  end
+
+  def running? : Bool
+    child = @child
+    !child.nil? && !child.ended?
+  end
+
+  # Runs the block once no other is running.
+  def alone(& : -> Any | McpError) : Any | McpError
+    # A flag and not a channel: a cancelled task could not take its turn back out of one.
+    while @busy
+      return McpError.new("cancelled", -1) if sleep(5).is_a?(Cancelled)
+    end
+    @busy = true
+    defer leave
+    yield
+  end
+
+  private def leave : Nil
+    @busy = false
+  end
+
+  # Sends *text* and waits for the answer to *id*; 0 waits for none.
+  def ask(text : String, wait : Int32, id : Int32) : Any | McpError
+    unless running?
+      stop
+      child = Process.spawn(@command, @args, input: Redirect::Pipe, output: Redirect::Pipe, env: @env)
+      return McpError.new(child.message, -1) if child.is_a?(ProcessError)
+      @child = child
+    end
+    found = group do |g|
+      heard = Channel(Any | McpError).new(1)
+      g.spawn { heard.send(exchange(text, id)); nil }
+      select
+      when got = heard.receive
+        got.is_a?(Any | McpError) ? got : nil
+      when timeout(wait)
+        # Leaving early cancels the task that reads, and that ends the program.
+        return McpError.new("no answer in #{wait} ms, so the server was stopped", -1)
+      end
+    end
+    found || McpError.new("cancelled", -1)
+  end
+
+  private def exchange(text : String, id : Int32) : Any | McpError
+    child = @child
+    return McpError.new("the server is not running", -1) if child.nil?
+    sent = child.stdin.write(text + "\n")
+    return Any.new(nil) if id == 0 && sent.nil?
+    while true
+      line = child.stdout.read_line
+      return McpError.new("cancelled", -1) if line.is_a?(Cancelled)
+      if line.nil?
+        # Its output closes a moment before the system says that it ended.
+        stop
+        return McpError.new("the server ended without an answer", -1)
+      end
+      # Some write their log here too.
+      message = JSON.parse?(line)
+      if found = answer(message, id)
+        return found
+      end
+      asked = value_at(message, "id")
+      if (method = text_at(message, "method")) && asked
+        reply = method == "ping" ? %("result":{}) : %("error":{"code":-32601,"message":"not supported"})
+        child.stdin.write(%({"jsonrpc":"2.0","id":#{asked.to_json},#{reply}}\n))
+      end
+    end
+  end
+
+  # Closes its input, which tells it to end, and ends it two seconds later if it has not.
+  def stop : Nil
+    child = @child
+    return if child.nil?
+    @child = nil
+    child.stdin.close
+    group do |g|
+      ended = Channel(Bool).new(1)
+      g.spawn { child.wait; ended.send(true); nil }
+      select
+      when ended.receive
+        nil
+      when timeout(2000)
+        return
+      end
+    end
   end
 end
