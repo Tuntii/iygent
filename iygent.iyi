@@ -1,4 +1,4 @@
-# iygent: talk to Claude, OpenAI and OpenRouter, give a model tools, and let agents work together,
+# iygent: talk to Claude, OpenAI, Gemini and others, give a model tools, and let agents work together,
 # without writing an HTTP request.
 #
 #     import github.com/tuntii/iygent::{Agent, Claude, Param, ToolError, tool}
