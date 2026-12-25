@@ -1,0 +1,58 @@
+# The providers by name, and what each needs that the others do not. `model`, in the root module,
+# opens one: `model("groq:openai/gpt-oss-120b")`.
+
+module iygent/providers
+
+import std/json::{JSON, Any}
+import iygent/anthropic::{Claude}
+import iygent/chat_completions::{OpenAI}
+import iygent/models::{Model, ModelError}
+
+# *base_url* is nil when the class knows it, *key_name* the variable the key is read from, *extra*
+# JSON for every request, and *schemas* whether a stream can be held to a JSON Schema.
+pub struct Provider
+  getter name : String
+  getter base_url : String?
+  getter key_name : String
+  getter extra : String
+  getter schemas : Bool
+
+  def initialize(@name : String, @base_url : String?, @key_name : String, @extra : String = "{}", @schemas : Bool = true)
+  end
+
+  LIST = [
+    new("claude", nil, "ANTHROPIC_API_KEY"),
+    new("openai", nil, "OPENAI_API_KEY"),
+    new("openrouter", OpenAI::OPENROUTER, "OPENROUTER_API_KEY"),
+    new("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    new("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", schemas: false),
+    # Mistral refuses a field it does not know, and counts the tokens of a stream unasked.
+    new("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", %({"stream_options":null})),
+    new("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", schemas: false),
+    new("xai", "https://api.x.ai/v1", "XAI_API_KEY"),
+    new("ollama", "http://localhost:11434/v1", "OLLAMA_API_KEY"),
+    # Embeddings alone; Anthropic has none and points to it.
+    new("voyage", "https://api.voyageai.com/v1", "VOYAGE_API_KEY"),
+  ]
+
+  # The provider and the model's own name in "PROVIDER:MODEL".
+  def self.split(name : String) : {Provider, String} | ModelError
+    at = name.index(':')
+    return ModelError.new("no_provider", "'#{name}' names no provider: write PROVIDER:MODEL, for example openai:#{name}") if at.nil?
+    wanted = name[0, at]
+    found = LIST.find { |one| one.name == wanted }
+    return ModelError.new("no_provider", "no provider named '#{wanted}': it is one of #{LIST.map(&.name).join(", ")}") if found.nil?
+    {found, name[at + 1, name.bytesize]}
+  end
+
+  def self.model(name : String, key : String?, base_url : String?, extra : String, headers : Hash(String, String)) : Model | ModelError
+    provider, model = split(name)!
+    return Claude.new(model, key, base_url, extra: extra, headers: headers) if provider.name == "claude"
+    fields = JSON.parse(provider.extra).as_h.merge(JSON.parse(extra).as_h)
+    # A local Ollama asks for no key, and an empty one would be an error here.
+    key = key || Program.env(provider.key_name) || (provider.name == "ollama" ? "none" : nil)
+    opened = OpenAI.new(model, key, base_url || provider.base_url, provider.key_name, Any.new(fields).to_json, headers)
+    opened.schemas = provider.schemas
+    opened
+  end
+end

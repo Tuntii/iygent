@@ -1,0 +1,106 @@
+# Where conversations and graph runs are kept between two programs: a text under a key.
+
+module iygent/stores
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/mutex::{Mutex}
+import std/random::{Random}
+
+pub struct StoreError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for StoreError
+end
+
+# `impl Store for Database` keeps them in a place of your own.
+pub trait Store
+  # nil when nothing is there.
+  abstract def get(key : String) : String | StoreError | Nil
+  abstract def put(key : String, text : String) : StoreError?
+  abstract def delete(key : String) : StoreError?
+end
+
+# Kept for as long as the program runs.
+pub class MemoryStore
+  @texts : Mutex(Hash(String, String))
+
+  def initialize
+    @texts = Mutex.new { {} of String => String }
+  end
+end
+
+impl Store for MemoryStore
+  def get(key : String) : String | StoreError | Nil
+    text = @texts.get { |texts| texts[key]? }
+    text.is_a?(Cancelled) ? StoreError.new("cancelled") : text
+  end
+
+  def put(key : String, text : String) : StoreError?
+    done = @texts.lock { |texts| texts[key] = text }
+    done.is_a?(Cancelled) ? StoreError.new("cancelled") : nil
+  end
+
+  def delete(key : String) : StoreError?
+    done = @texts.lock { |texts| texts.delete(key) }
+    done.is_a?(Cancelled) ? StoreError.new("cancelled") : nil
+  end
+end
+
+# A file per key in one folder, which is made when it is missing.
+#
+# shortcut: the whole text is written each time; use a database when a conversation grows to megabytes.
+pub class FileStore
+  getter folder : String
+
+  def initialize(@folder : String)
+  end
+
+  # Any text is a key, whoever wrote it. What is not a small letter, a digit, '-' or '_' is spelled
+  # out, so no key leaves the folder and "A" is not "a" on Windows; the '_' in front keeps "nul" a file.
+  private def path(key : String) : String
+    name = String.build do |text|
+      key.each_byte do |byte|
+        char = byte.unsafe_chr
+        plain = char.ascii_lowercase? || char.ascii_number? || char == '-' || char == '_'
+        text << (plain ? char.to_s : "%" + byte.to_s(16).rjust(2, '0'))
+      end
+    end
+    File.join(@folder, "_#{name}.json")
+  end
+end
+
+impl Store for FileStore
+  def get(key : String) : String | StoreError | Nil
+    text = File.read?(path(key))
+    return text if text.is_a?(String)
+    text.not_found? ? nil : StoreError.new(text.message)
+  end
+
+  # Written beside the old text and moved over it: a crash leaves one of the two, never half.
+  def put(key : String, text : String) : StoreError?
+    target = path(key)
+    fresh = "#{target}.#{Random.hex(8)}"
+    # These panic when the system refuses, which a task turns into a value.
+    done = group do |g|
+      g.spawn {
+        Dir.mkdir_p(@folder)
+        File.write(fresh, text)
+        File.rename(fresh, target)
+      }.value
+    end
+    return nil unless done.is_a?(Panicked)
+    File.delete(fresh) if File.exists?(fresh)
+    StoreError.new(done.text)
+  end
+
+  def delete(key : String) : StoreError?
+    target = path(key)
+    done = group { |g| g.spawn { File.delete(target) if File.exists?(target) }.value }
+    done.is_a?(Panicked) ? StoreError.new(done.text) : nil
+  end
+end

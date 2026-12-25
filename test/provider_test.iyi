@@ -1,0 +1,31 @@
+# Models by name, and what each provider needs that the others do not.
+
+module test/provider_test
+
+import iygent::{Agent, Claude, Model, ModelError, OpenAI, model}
+import iygent/testing::{said, with_fake}
+
+def address(name : String) : String
+  found = model(name, key: "k")
+  found.is_a?(ModelError) ? found.message : "#{found.model} at #{found.base_url}#{found.path}, #{found.key_name}"
+end
+
+assert_eq address("groq:openai/gpt-oss-120b"), "openai/gpt-oss-120b at https://api.groq.com/openai/v1/chat/completions, GROQ_API_KEY", "groq"
+assert_eq address("openrouter:vendor/model:free"), "vendor/model:free at https://openrouter.ai/api/v1/chat/completions, OPENROUTER_API_KEY", "a colon in the model's own name"
+assert_eq address("gemini:g"), "g at https://generativelanguage.googleapis.com/v1beta/openai/chat/completions, GEMINI_API_KEY", "gemini"
+claude = model("claude:claude-haiku-5-5", key: "k").or_panic
+assert claude.is_a?(Claude) && claude.model == "claude-haiku-5-5", "claude is its own API"
+assert_eq address("acme:m"), "no provider named 'acme': it is one of claude, openai, openrouter, gemini, groq, mistral, deepseek, xai, ollama, voyage", "unknown"
+assert_eq address("gpt"), "'gpt' names no provider: write PROVIDER:MODEL, for example openai:gpt", "no provider at all"
+
+# Mistral refuses a field it does not know; a program's own fields stay.
+with_fake([said("ok"), said("ok")]) do |fake|
+  mistral = model("mistral:m", key: "k", base_url: fake.url, extra: %({"random_seed":1})).or_panic
+  assert_eq Agent.new(mistral).run("hi"), "ok", "answers"
+  assert fake.bodies[0]["stream_options"]?.nil?, "no stream_options"
+  assert_eq fake.bodies[0]["random_seed"].as_i, 1, "the program's field"
+
+  # Ollama asks for no key, so a missing one is no error.
+  assert_eq Agent.new(model("ollama:m", base_url: fake.url).or_panic).run("hi"), "ok", "no key"
+end
+puts "provider ok"

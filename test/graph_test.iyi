@@ -1,0 +1,155 @@
+# Steps that share a state: in a row, side by side, round again, and waiting for a person.
+
+module test/graph_test
+
+import std/json::{serializable}
+import iygent::{Agent, Event, Graph, GraphError, MemoryStore, ModelError, OpenAI, Pause}
+import iygent/testing::{Answer, said, with_fake}
+
+class Essay
+  property topic : String
+  property text : String = ""
+  property log : Array(String) = [] of String
+
+  def initialize(@topic : String)
+  end
+
+  derive serializable
+end
+
+def show(result : Essay | Error) : String
+  result.is_a?(Error) ? "#{result.class}: #{result.message}" : result.log.join(" ")
+end
+
+def note(name : String) : Proc(Essay, Nil)
+  ->(essay : Essay) : Nil { essay.log << name; nil }
+end
+
+# From the first step on; a step's answer goes before its `to`.
+loop = Graph(Essay).new
+loop.step("draft", note("draft"), to: "check")
+loop.step("check", ->(essay : Essay) : String? { essay.log.size < 4 ? "draft" : nil })
+assert_eq show(loop.run(Essay.new("tea"))), "draft draft draft draft", "again until it is good"
+
+# Two at the same time, and what follows both once.
+def later(name : String, ms : Int32) : Proc(Essay, Nil)
+  ->(essay : Essay) : Nil { sleep(ms); essay.log << name; nil }
+end
+
+wide = Graph(Essay).new
+wide.step("start", ->(essay : Essay) : Array(String) { ["slow", "fast"] }, to: "never")
+wide.step("slow", later("slow", 40), to: "join")
+wide.step("fast", later("fast", 1), to: ["join"])
+wide.step("join", note("join"))
+wide.step("never", note("never"))
+assert_eq show(wide.run(Essay.new("tea"))), "fast slow join", "side by side"
+
+# A model's failure is the run's.
+with_fake([said("Tea is hot."), Answer.new(400, %({"error":{"type":"bad","message":"no"}}))]) do |fake|
+  writer = Agent.new(OpenAI.new("m", key: "k", base_url: fake.url))
+  graph = Graph(Essay).new
+  graph.step("write", ->(essay : Essay) : ModelError? { essay.text = writer.run(essay.topic)!; nil }, to: "again")
+  graph.step("again", ->(essay : Essay) : ModelError? { essay.text = writer.run("Shorter.")!; nil })
+  essay = Essay.new("tea")
+  assert graph.run(essay).is_a?(ModelError), "the error itself"
+  assert_eq essay.text, "Tea is hot.", "what was done before stays"
+end
+
+# A kept run goes on with the steps that did not end, and those alone.
+store = MemoryStore.new
+broken = true
+half = -> : Graph(Essay) {
+  graph = Graph(Essay).new
+  graph.step("start", note("start"), to: ["good", "bad", "crash"])
+  graph.step("good", note("good"), to: "join")
+  graph.step("bad", ->(essay : Essay) : GraphError? { broken ? GraphError.new("not now") : (essay.log << "bad"; nil) }, to: "join")
+  graph.step("crash", ->(essay : Essay) : Nil { raise "boom" if broken; essay.log << "crash"; nil }, to: "other")
+  graph.step("join", note("join"))
+  graph.step("other", note("other"))
+  graph
+}
+assert_eq show(half.call.run(Essay.new("tea"), "run-1", store)), "Iygent::Graphs::GraphError: not now", "stopped"
+assert_eq show(half.call.resume("run-1", store)), "Iygent::Graphs::GraphError: not now", "still"
+broken = false
+assert_eq show(half.call.resume("run-1", store)), "start good bad crash join other", "in another program"
+assert_eq show(half.call.resume("run-1", store)), "start good bad crash join other", "a finished run answers its state"
+assert_eq show(half.call.resume("run-2", store)), "Iygent::Graphs::GraphError: there is no run 'run-2'", "never started"
+store.put("run-3", %({"state":{"topic":1},"now":[]})).or_panic
+assert show(half.call.resume("run-3", store)).starts_with?("Iygent::Graphs::GraphError: the state of 'run-3'"), "a state of another shape"
+store.put("run-3", "[]").or_panic
+assert half.call.resume("run-3", store).is_a?(GraphError), "not a run"
+
+broken = true
+lone = Graph(Essay).new
+lone.step("crash", ->(essay : Essay) : Nil { raise "boom" if broken; nil })
+assert_eq show(lone.run(Essay.new("tea"))), "Iygent::Graphs::GraphError: step 'crash' crashed: boom", "a crash is an error too"
+
+# A step may ask, and gets the answer when the run goes on.
+asking = Graph(Essay).new
+asking.step("draft", note("draft"), to: "review")
+asking.step("review", ->(essay : Essay, answer : String?) : String | Pause | Nil {
+  return Pause.new("Publish '#{essay.topic}'?") if answer.nil?
+  essay.log << answer
+  answer == "yes" ? nil : "draft"
+}, to: "publish")
+asking.step("publish", note("publish"))
+paused = asking.run(Essay.new("tea"), "ask", store)
+assert paused.is_a?(Pause), "waits"
+assert_eq show(paused), "Iygent::Graphs::Pause: Publish 'tea'?", "with its question"
+assert asking.resume("ask", store).is_a?(Pause), "nobody answered"
+assert asking.resume("ask", store, "no").is_a?(Pause), "asks again after another draft"
+assert_eq show(asking.resume("ask", store, "yes")), "draft no draft yes publish", "goes on"
+assert asking.run(Essay.new("tea")).is_a?(GraphError), "a run that is not kept cannot wait"
+
+# Two questions at once: each gets its own answer.
+two = Graph(Essay).new
+two.step("start", note("start"), to: ["a", "b"])
+["a", "b"].each do |name|
+  two.step(name, ->(essay : Essay, answer : String?) : Pause? {
+    return Pause.new("#{name}?") if answer.nil?
+    essay.log << "#{name}=#{answer}"
+    nil
+  })
+end
+assert_eq show(two.run(Essay.new("tea"), "two", store)), "Iygent::Graphs::Pause: a?", "the first"
+assert_eq show(two.resume("two", store, "1")), "Iygent::Graphs::Pause: b?", "then the other"
+assert_eq show(two.resume("two", store, "2")), "start a=1 b=2", "each its own"
+
+# A failure beside a question is told first, and the question is not lost.
+broken = true
+mixed = Graph(Essay).new
+mixed.step("start", note("start"), to: ["ask", "fail"])
+mixed.step("ask", ->(essay : Essay, answer : String?) : Pause? { answer.nil? ? Pause.new("ok?") : (essay.log << answer; nil) })
+mixed.step("fail", ->(essay : Essay) : GraphError? { broken ? GraphError.new("not now") : nil })
+assert_eq show(mixed.run(Essay.new("tea"), "mixed", store)), "Iygent::Graphs::GraphError: not now", "the failure"
+broken = false
+assert_eq show(mixed.resume("mixed", store, "too early")), "Iygent::Graphs::Pause: ok?", "an answer to nobody goes nowhere"
+assert_eq show(mixed.resume("mixed", store, "yes")), "start yes", "the question"
+
+# Names that lead nowhere, before anything runs where that can be seen.
+lost = Graph(Essay).new
+lost.step("draft", note("draft"), to: "chekc")
+lost.step("check", note("check"))
+essay = Essay.new("tea")
+assert_eq show(lost.run(essay)), "Iygent::Graphs::GraphError: step 'draft' goes on to 'chekc', and the steps are draft, check", "a typo in `to`"
+assert_eq essay.log.size, 0, "nothing ran"
+stray = Graph(Essay).new
+stray.step("draft", ->(essay : Essay) : String { "nowhere" })
+assert_eq show(stray.run(Essay.new("tea"))), "Iygent::Graphs::GraphError: step 'draft' goes on to 'nowhere', and the steps are draft", "a typo in an answer"
+assert Graph(Essay).new.run(Essay.new("tea")).is_a?(GraphError), "no steps"
+
+# Round and round.
+round = Graph(Essay).new
+round.max_rounds = 3
+round.step("a", note("a"), to: "a")
+assert_eq show(round.run(Essay.new("tea"), "round", store)), "Iygent::Graphs::GraphError: not done after 3 rounds", "stopped"
+assert round.resume("round", store).is_a?(GraphError), "three more"
+
+# What happens, as it happens.
+seen = [] of String
+loop.trace = ->(event : Event) : Nil { seen << "#{event.kind} #{event.name} #{event.error || "ok"}"; nil }
+essay = Essay.new("tea")
+essay.log.concat(["x", "x", "x"])
+loop.run(essay)
+assert_eq seen, ["step draft ok", "step check ok"], "each step"
+puts "graph ok"

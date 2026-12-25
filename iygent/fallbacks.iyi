@@ -1,0 +1,83 @@
+# A model with others behind it, of any provider.
+#
+#     agent = Agent.new(Fallback.new([Claude.new, model("openai:MODEL").or_panic]))
+
+module iygent/fallbacks
+
+import std/json::{Any}
+import iygent/models::{Message, Model, ModelError, Reply, ToolCall, ToolResult, Turn}
+import iygent/tools::{Media, Tool}
+
+# Asks the first model, and the next one when it fails after its own retries. The conversation is
+# kept in the first one's JSON and translated for the others. A refusal and a reply cut off at
+# `max_tokens` are answers about the prompt and come back as they are, and so does an error after
+# some text was handed out.
+pub class Fallback < Model
+  getter models : Array(Model)
+
+  # Of any element type: two models of one class make an array of that class.
+  def initialize(models : Array(M)) forall M
+    raise "a Fallback needs at least one model" if models.empty?
+    @models = models.map(&.as(Model))
+    super(@models[0].model, @models[0].base_url, nil, Any.new(@models[0].extra).to_json, {} of String => String)
+  end
+
+  def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
+    spoke = false
+    heard = ->(piece : String) : Nil {
+      spoke = true
+      on_text.call(piece)
+    }
+    result = @models[0].turn(system, messages, tools, heard, schema)
+    @models.each_with_index do |model, index|
+      next if index == 0
+      return result if result.is_a?(Turn) || spoke || ["refusal", "max_tokens", "cancelled"].includes?(result.kind)
+      result = model.turn(system, model.adopt(messages), tools, heard, schema)
+      if result.is_a?(Turn)
+        said = Message.read(result.message)
+        return Turn.new(@models[0].assistant(said.text, said.calls), result.text, result.calls, result.stop, result.usage)
+      end
+    end
+    result
+  end
+
+  def user(text : String) : Any
+    @models[0].user(text)
+  end
+
+  def user(text : String, files : Array(Media)) : Any
+    @models[0].user(text, files)
+  end
+
+  def assistant(text : String, calls : Array(ToolCall)) : Any
+    @models[0].assistant(text, calls)
+  end
+
+  def results(results : Array(ToolResult)) : Array(Any)
+    @models[0].results(results)
+  end
+
+  def unbind(messages : Array(Any)) : Array(Any)
+    @models[0].unbind(messages)
+  end
+
+  def path : String
+    @models[0].path
+  end
+
+  def key_name : String
+    @models[0].key_name
+  end
+
+  def auth(key : String) : Hash(String, String)
+    @models[0].auth(key)
+  end
+
+  def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
+    @models[0].body(system, messages, tools)
+  end
+
+  def reply : Reply
+    @models[0].reply
+  end
+end

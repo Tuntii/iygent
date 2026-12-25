@@ -10,8 +10,8 @@ module iygent/anthropic
 
 import std/json::{JSON, Any}
 import iygent/read::{int_at, list_at, text_at, value_at}
-import iygent/tools::{Tool}
-import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, Usage}
+import iygent/tools::{Media, Tool}
+import iygent/models::{Model, ModelError, Reply, Stop, ToolCall, ToolResult, Turn, UNREADABLE, Usage}
 
 pub class Claude < Model
   API = "https://api.anthropic.com"
@@ -52,6 +52,31 @@ pub class Claude < Model
     Any.new({"role" => Any.new("user"), "content" => Any.new(text)})
   end
 
+  # Files come before the words about them, as Anthropic advises.
+  def user(text : String, files : Array(Media)) : Any
+    return user(text) if files.empty?
+    Any.new({"role" => Any.new("user"), "content" => Any.new(files.map { |file| part(file) } + [words(text)])})
+  end
+
+  def assistant(text : String, calls : Array(ToolCall)) : Any
+    blocks = text.empty? ? [] of Any : [words(text)]
+    calls.each do |call|
+      blocks << Any.new({"type" => Any.new("tool_use"), "id" => Any.new(call.id), "name" => Any.new(call.name), "input" => input(call)})
+    end
+    Any.new({"role" => Any.new("assistant"), "content" => Any.new(blocks)})
+  end
+
+  private def words(text : String) : Any
+    Any.new({"type" => Any.new("text"), "text" => Any.new(text)})
+  end
+
+  private def part(file : Media) : Any
+    source = {"type" => Any.new("base64"), "media_type" => Any.new(file.type), "data" => Any.new(file.data)}
+    block = {"type" => Any.new(file.type.starts_with?("image/") ? "image" : "document"), "source" => Any.new(source)}
+    block["title"] = Any.new(file.name) unless file.name.empty? || file.type.starts_with?("image/")
+    Any.new(block)
+  end
+
   # Every result in one message: apart, they teach the model to stop calling tools together.
   def results(results : Array(ToolResult)) : Array(Any)
     blocks = results.map do |result|
@@ -67,13 +92,9 @@ pub class Claude < Model
 
   private def content(result : ToolResult) : Any
     return Any.new(result.text) if result.images.empty?
-    parts = result.images.map do |image|
-      source = {"type" => Any.new("base64"), "media_type" => Any.new(image.type), "data" => Any.new(image.data)}
-      Any.new({"type" => Any.new("image"), "source" => Any.new(source)})
-    end
+    parts = result.images.map { |image| part(image) }
     # An empty text block is refused.
-    parts = [Any.new({"type" => Any.new("text"), "text" => Any.new(result.text)})] + parts unless result.text.empty?
-    Any.new(parts)
+    Any.new(result.text.empty? ? parts : [words(result.text)] + parts)
   end
 
   def body(system : String, messages : Array(Any), tools : Array(Tool)) : Hash(String, Any)
@@ -94,9 +115,29 @@ pub class Claude < Model
     fields
   end
 
+  # Thinking is signed for the instructions and tools it was made under, and refused with others.
+  def unbind(messages : Array(Any)) : Array(Any)
+    messages.compact_map do |message|
+      blocks = list_at(message, "content").reject { |block| (text_at(block, "type") || "").ends_with?("thinking") }
+      next message if blocks.size == list_at(message, "content").size
+      blocks.empty? ? nil : Any.new(message.as_h.merge({"content" => Any.new(blocks)}))
+    end
+  end
+
+  def shaped(schema : Any) : Hash(String, Any)?
+    format = {"type" => Any.new("json_schema"), "schema" => schema}
+    {"output_config" => Any.new({"format" => Any.new(format)})}
+  end
+
   def reply : Reply
     ClaudeReply.new
   end
+end
+
+# An input goes back as an object, whatever the model wrote.
+def input(call : ToolCall) : Any
+  args = call.args
+  args && args.as_h? ? args : Any.new({UNREADABLE => Any.new(call.text)})
 end
 
 class ClaudeReply < Reply
@@ -119,6 +160,7 @@ class ClaudeReply < Reply
       count(value_at(data, "message", "usage"))
     when "content_block_start"
       block = value_at(data, "content_block")
+      hand_over if text_at(block, "type") == "fallback"
       @blocks << ((block.nil? ? nil : block.as_h?) || {} of String => Any)
       @grown = String::Builder.new
     when "content_block_delta"
@@ -149,6 +191,11 @@ class ClaudeReply < Reply
       @grown << (text_at(delta, "thinking") || "")
     when "input_json_delta"
       @grown << (text_at(delta, "partial_json") || "")
+    when "compaction_delta"
+      # The server's summary of the conversation, in one piece.
+      if summary = delta["content"]?
+        @blocks[@blocks.size - 1]["content"] = summary
+      end
     when "signature_delta"
       if signature = delta["signature"]?
         @blocks[@blocks.size - 1]["signature"] = signature
@@ -159,6 +206,18 @@ class ClaudeReply < Reply
         block["citations"] = Any.new(list_at(Any.new(block), "citations") + [citation])
       end
     end
+  end
+
+  # The server passed the turn on to another model. What the first one thought and the calls it left
+  # open are refused when they come back; its words and finished searches stay.
+  private def hand_over : Nil
+    finished = @blocks.map { |block| text_at(Any.new(block), "tool_use_id") }
+    @blocks = @blocks.reject do |block|
+      type = text_at(Any.new(block), "type") || ""
+      ["thinking", "redacted_thinking", "connector_text", "tool_use"].includes?(type) ||
+        (type == "server_tool_use" && !finished.includes?(text_at(Any.new(block), "id")))
+    end
+    @calls.clear
   end
 
   private def close : Nil
@@ -173,15 +232,10 @@ class ClaudeReply < Reply
     when "tool_use"
       call = ToolCall.new(block["id"].as_s, block["name"].as_s, grown)
       @calls << call
-      block["input"] = object(call.args)
+      block["input"] = input(call)
     when "server_tool_use"
-      block["input"] = object(JSON.parse?(grown)) unless grown.empty?
+      block["input"] = input(ToolCall.new("", "", grown)) unless grown.empty?
     end
-  end
-
-  # An input goes back as an object, whatever the model wrote.
-  private def object(value : Any?) : Any
-    value && value.as_h? ? value : Any.new({} of String => Any)
   end
 
   # The counts are totals so far, and a later event may leave some out.

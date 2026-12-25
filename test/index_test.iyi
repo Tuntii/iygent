@@ -1,0 +1,139 @@
+# Texts in pieces, their vectors from a provider, and the search over them.
+
+module test/index_test
+
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, Index, MemoryStore, ModelError, OpenAI, Passage, Store, StoreError, model}
+import iygent/testing::{Answer, Fake, asks, said, with_fake}
+
+# Pieces end where a paragraph, a line, a sentence or a word does.
+assert_eq Index.split("  Tea is hot.\n"), ["Tea is hot."], "a short text is one piece"
+assert_eq Index.split(" \n "), [] of String, "nothing"
+assert_eq Index.split("One two three.\n\nFour five six.", 20, 0), ["One two three.", "Four five six."], "paragraphs"
+assert_eq Index.split("One two three. Four five six.", 20, 0), ["One two three.", "Four five six."], "sentences"
+assert_eq Index.split("One. Two three four five six.", 20, 0), ["One. Two three four", "five six."], "but no piece shorter than half"
+words = (1..60).to_a.map { |n| "word#{n}" }
+pieces = Index.split(words.join(" "), 100, 30)
+assert pieces.all? { |piece| piece.bytesize <= 100 && piece.split(' ').all? { |word| words.includes?(word) } }, "whole words, and never more than asked for"
+assert pieces[1].starts_with?(pieces[0].split(' ').last(2)[0]) || pieces[0].includes?(pieces[1].split(' ')[0]), "each starts with the end of the one before"
+assert_eq pieces.map { |piece| piece.split(' ') }.reduce([] of String) { |all, some| all + some }.uniq, words, "nothing is lost"
+assert_eq Index.split("ş" * 100, 15, 0).join, "ş" * 100, "no letter is cut in two"
+
+# Whatever the text: pieces of the text itself, small enough, and every letter in one of them.
+letters = ["a", "ş", "語", "🙂", " ", "\n", ". "]
+(1..400).each do |seed|
+  size = 4 + seed % 23
+  overlap = (seed % 3) * (size - 1) // 4
+  text = (0...60).to_a.map { |n| letters[(seed * 31 + n * n * 7 + n * seed) % 7] }.join
+  pieces = Index.split(text, size, overlap)
+  # How far the pieces reach: each is somewhere in the text, with nothing but space before it.
+  reach = 0
+  pieces.each do |piece|
+    assert piece.bytesize <= size, "small enough"
+    ends = (0..text.bytesize - piece.bytesize).to_a.select { |at| text[at, piece.bytesize] == piece && (at <= reach || text[reach, at - reach].strip.empty?) }
+    assert !ends.empty?, "a piece of the text, and nothing left out before it"
+    reach = [reach, (ends.last? || 0) + piece.bytesize].max
+  end
+  assert text[reach, text.bytesize].strip.empty?, "to the end"
+end
+
+# A vector per text, in the order of the texts whatever the order of the answer.
+def vectors(list : Array(Array(Float64))) : Answer
+  data = list.map_with_index { |vector, index| %({"index":#{index},"embedding":#{JSON.to_json(vector)}}) }
+  Answer.new(200, %({"data":[#{data.reversed.join(",")}]}))
+end
+
+def gpt(fake : Fake) : OpenAI
+  gpt = OpenAI.new("m", key: "k", base_url: fake.url)
+  gpt.backoff = 1
+  gpt
+end
+
+with_fake([Answer.new(429, "{}"), Answer.new(200, %({"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[0.5,-1]}]}))]) do |fake|
+  assert_eq gpt(fake).embed(["a", "b"]).or_panic, [[0.5, -1.0], [0.0, 1.0]], "tried again, and in order"
+  assert_eq [fake.requests[1].path, fake.bodies[1].to_json], ["/embeddings", %({"model":"m","input":["a","b"]})], "what is asked for"
+end
+with_fake([vectors((0...32).to_a.map { |n| [n.to_f] }), vectors([[32.0]])]) do |fake|
+  assert_eq gpt(fake).embed((0..32).to_a.map(&.to_s)).or_panic.map(&.first), (0..32).to_a.map(&.to_f), "many texts in several requests"
+end
+with_fake([vectors([[1.0]]), Answer.new(400, %({"error":{"type":"bad","message":"no"}}))]) do |fake|
+  short = gpt(fake).embed(["a", "b"])
+  assert_eq short.is_a?(ModelError) ? short.kind : "", "bad_response", "fewer than asked for"
+  bad = gpt(fake).embed(["a"])
+  assert_eq bad.is_a?(ModelError) ? bad.kind : "", "bad", "the provider's error"
+end
+none = Claude.new(key: "k").embed(["a"])
+assert_eq none.is_a?(ModelError) ? none.kind : "", "no_embeddings", "Claude has none"
+assert_eq model("voyage:voyage-4", key: "k").or_panic.base_url, "https://api.voyageai.com/v1", "a provider for embeddings"
+
+# The closest first, whatever the length of the vectors.
+def told(found : Array(Passage) | ModelError) : Array(String)
+  found.is_a?(ModelError) ? [found.kind] : found.map { |one| "#{one.id}: #{one.text} #{one.score.round(2)}" }
+end
+
+store = MemoryStore.new
+with_fake([vectors([[3.0, 4.0], [0.0, 2.0]]), vectors([[0.0, 5.0]]), vectors([[1.0, 0.0]]), vectors([[1.0, 0.0]])]) do |fake|
+  index = Index.new(gpt(fake)).keep("docs", store).or_panic
+  assert_eq told(index.search("anything")), [] of String, "an empty index"
+  assert index.add({"tea.md" => "Tea is hot.", "ice.md" => "Ice is cold."}).nil?, "added"
+  assert_eq told(index.search("How cold?")), ["ice.md: Ice is cold. 1.0", "tea.md: Tea is hot. 0.8"], "found"
+  assert index.add("tea.md", "Tea is hot.").nil?, "known already"
+  assert_eq fake.bodies.size, 2, "and not paid for again"
+  assert index.add("tea.md", "Tea is cold.").nil?, "changed"
+  assert_eq told(index.search("How cold?", 1)), ["tea.md: Tea is cold. 1.0"], "the new text, and as many as asked for"
+  index.remove("tea.md").or_panic
+end
+
+# Kept for the next program.
+with_fake([vectors([[0.0, 1.0]]), vectors([[0.0, 1.0]])]) do |fake|
+  index = Index.new(gpt(fake)).keep("docs", store).or_panic
+  assert_eq told(index.search("How cold?")), ["ice.md: Ice is cold. 1.0"], "without another request for the texts"
+  assert Index.new(OpenAI.new("other", key: "k")).keep("docs", store).is_a?(StoreError), "another model's vectors mean something else"
+  store.put("broken", "[]").or_panic
+  assert Index.new(gpt(fake)).keep("broken", store).is_a?(StoreError), "not an index"
+end
+
+# As a tool.
+with_fake([vectors([[1.0, 0.0]]), asks("docs", [%({"query":"tea"}), "{}"]), vectors([[1.0, 0.0]]), said("Hot.")]) do |fake|
+  index = Index.new(gpt(fake))
+  index.add("tea.md", "Tea is hot.").or_panic
+  agent = Agent.new(gpt(fake), "", [index.as_tool("docs", "Searches the handbook")])
+  assert_eq agent.run("Is tea hot?"), "Hot.", "answer"
+  sent = fake.bodies[3]["messages"]
+  assert_eq [sent[2]["content"].as_s, sent[3]["content"].as_s], ["[tea.md]\nTea is hot.", "Error: missing required field 'query'"], "the pieces, with their names"
+end
+
+# What could not be saved is saved by the next `add`, and not taken for known.
+class Shaky
+  property failing : Bool = false
+  getter inner : MemoryStore = MemoryStore.new
+
+  def initialize
+  end
+end
+
+impl Store for Shaky
+  def get(key : String) : String | StoreError | Nil
+    @inner.get(key)
+  end
+
+  def put(key : String, text : String) : StoreError?
+    @failing ? StoreError.new("full") : @inner.put(key, text)
+  end
+
+  def delete(key : String) : StoreError?
+    @inner.delete(key)
+  end
+end
+
+shaky = Shaky.new
+with_fake([vectors([[1.0, 0.0]])]) do |fake|
+  index = Index.new(gpt(fake)).keep("docs", shaky).or_panic
+  shaky.failing = true
+  assert !index.add("tea.md", "Tea is hot.").nil?, "not saved"
+  shaky.failing = false
+  assert index.add("tea.md", "Tea is hot.").nil?, "saved"
+  assert !shaky.inner.get("docs").nil?, "there"
+  assert_eq fake.bodies.size, 1, "without paying again"
+end
+puts "index ok"

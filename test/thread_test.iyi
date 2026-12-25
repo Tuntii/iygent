@@ -1,0 +1,303 @@
+# Conversations that outlive the program, calls that wait for somebody, and runs that stopped.
+
+module test/thread_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import iygent::{Agent, Claude, Event, Fallback, FileStore, MemoryStore, Model, ModelError, OpenAI, StoreError, Tool, ToolCall, ToolError, ToolOutput, Usage}
+import iygent/models::{Stop, Turn}
+import iygent/testing::{Answer, Fake, asks, events, said, with_fake}
+
+def show(answer : String | ModelError) : String
+  answer.is_a?(ModelError) ? answer.kind : answer
+end
+
+def gpt(fake : Fake) : OpenAI
+  model = OpenAI.new("m", key: "k", base_url: fake.url)
+  model.retries = 0
+  model
+end
+
+def clear(folder : String) : Nil
+  return unless Dir.exists?(folder)
+  Dir.children(folder).each { |name| File.delete(File.join(folder, name)) }
+  Dir.delete(folder)
+end
+
+folder = File.join(Dir.tempdir, "iygent-thread-test")
+clear(folder)
+store = FileStore.new(folder)
+
+# Any text is a key, and none of them reaches outside the folder.
+def text(answer : String | StoreError | Nil) : String
+  answer.is_a?(StoreError) ? "error" : answer || "nothing"
+end
+
+keys = ["user-42", "../up", "A", "a", "nul", "ş/1", ""]
+keys.each { |key| store.put(key, "<#{key}>").or_panic }
+assert_eq keys.map { |key| text(store.get(key)) }, keys.map { |key| "<#{key}>" }, "each key has its own text"
+assert_eq Dir.children(folder).size, keys.size, "all in the folder, nothing left beside them"
+store.put("a", "new").or_panic
+assert_eq text(store.get("a")), "new", "the later text"
+keys.each { |key| store.delete(key).or_panic }
+assert_eq text(store.get("a")), "nothing", "deleted"
+assert store.delete("a").nil?, "deleting nothing is no error"
+File.write(File.join(folder, "file"), "")
+assert FileStore.new(File.join(folder, "file")).put("a", "x").is_a?(StoreError), "a folder that cannot be"
+
+# A thread goes on in another agent, as if it were the same one.
+with_fake([said("Hello Ada."), said("Ada.")]) do |fake|
+  agent = Agent.new(gpt(fake), "Be brief.").thread("ada", store).or_panic
+  assert_eq show(agent.run("I am Ada.")), "Hello Ada.", "answer"
+  later = Agent.new(gpt(fake), "Be brief.").thread("ada", store).or_panic
+  assert_eq show(later.run("Who am I?")), "Ada.", "remembers"
+  assert_eq fake.bodies[1]["messages"].size, 4, "the instructions, what was said, the new prompt"
+end
+store.put("broken", "{").or_panic
+assert Agent.new(OpenAI.new("m", key: "k")).thread("broken", store).is_a?(StoreError), "not a conversation"
+
+# Claude's thinking belongs to the instructions and tools it was made under: with others it is left
+# out, and another provider gets the conversation in its own JSON.
+thought = events(%({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"s"}}|{"type":"content_block_stop","index":0}|{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}|{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi."}}|{"type":"content_block_stop","index":1}|{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}|{"type":"message_stop"}).split('|'))
+with_fake([thought]) do |fake|
+  claude = Claude.new(key: "k", base_url: fake.url)
+  Agent.new(claude, "One.").thread("claude", store).or_panic.run("hi")
+  kept = ->(agent : Agent) : String { agent.thread("claude", store).or_panic.messages[1]["content"].to_json }
+  assert_eq kept.call(Agent.new(claude, "One.")), %([{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"Hi."}]), "the same agent"
+  assert_eq kept.call(Agent.new(claude, "Two.")), %([{"type":"text","text":"Hi."}]), "other instructions"
+  assert_eq kept.call(Agent.new(gpt(fake), "One.")), %("Hi."), "another provider"
+  assert_eq kept.call(Agent.new(Fallback.new([claude, gpt(fake)] of Model), "Two.")), %([{"type":"text","text":"Hi."}]), "other instructions, with a fallback"
+  tuned = Claude.new(key: "k", base_url: fake.url, extra: %({"system":"Two."}))
+  assert_eq kept.call(Agent.new(Fallback.new([tuned, gpt(fake)] of Model), "One.")), %([{"type":"text","text":"Hi."}]), "instructions in extra"
+end
+
+# Calls that wait for a person, across two programs.
+paid = [] of String
+pay = Tool.new("pay", "Pays", %({"type":"object","properties":{"to":{"type":"string"}}}), ->(args : Any) : String {
+  paid << args["to"].as_s
+  "paid"
+})
+bob = ->(call : ToolCall) : Bool { call.text.includes?("Bob") }
+with_fake([asks("pay", [%({"to":"Ann"}), %({"to":"Bob"})]), said("done")]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay]).thread("pay", store).or_panic
+  agent.hold = bob
+  assert_eq show(agent.run("Pay them.")), "held", "waits"
+  assert_eq paid.size, 0, "nothing of the turn ran"
+  assert_eq agent.pending.map(&.text), [%({"to":"Bob"})], "what it waits for"
+
+  later = Agent.new(gpt(fake), "", [pay]).thread("pay", store).or_panic
+  later.hold = bob
+  assert_eq show(later.resume), "held", "nobody decided"
+  asked = [] of String
+  answer = later.resume { |call|
+    asked << call.text
+    "the user said no"
+  }
+  assert_eq show(answer), "done", "goes on"
+  assert_eq asked, [%({"to":"Bob"})], "asked about the one that waited"
+  assert_eq paid, ["Ann"], "the other ran"
+  assert_eq fake.bodies[1]["messages"][3]["content"].as_s, "Error: the user said no", "and the model knows why"
+  assert_eq later.pending.size, 0, "nothing waits"
+end
+
+# Going on with something else instead leaves no call without an answer.
+with_fake([asks("pay", [%({"to":"Bob"})]), said("fine")]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.hold = bob
+  agent.run("Pay Bob.")
+  assert_eq show(agent.run("Never mind.")), "fine", "answer"
+  sent = fake.bodies[1]["messages"]
+  assert_eq [sent[2]["role"].as_s, sent[3]["content"].as_s], ["tool", "Never mind."], "the call first, then the prompt"
+end
+
+# An agent used as a tool cannot ask anybody, so a call it has to hold does not run.
+with_fake([asks("clerk", [%({"task":"Pay Bob."})]), asks("pay", [%({"to":"Bob"})]), said("sorry")]) do |fake|
+  clerk = Agent.new(gpt(fake), "", [pay])
+  clerk.hold = bob
+  assert_eq show(Agent.new(gpt(fake), "", [clerk.as_tool("clerk", "Pays")]).run("go")), "sorry", "answer"
+  assert fake.bodies[2]["messages"][2]["content"].as_s.starts_with?("Error: held"), "the lead is told"
+  assert_eq paid, ["Ann"], "not run"
+end
+
+# A run that failed goes on where it was, without a new prompt.
+paid.clear
+with_fake([asks("pay", [%({"to":"Ann"})]), Answer.new(500, "{}"), said("ok")]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  assert_eq show(agent.resume), "nothing", "no run yet"
+  assert_eq show(agent.run("go")), "http_500", "failed"
+  assert_eq show(agent.resume), "ok", "goes on"
+  assert_eq paid, ["Ann"], "the tool ran once"
+  assert_eq fake.bodies[2].to_json, fake.bodies[1].to_json, "the same request again"
+  assert_eq show(agent.resume), "ok", "a finished run answers what it said"
+  assert_eq fake.bodies.size, 3, "without asking"
+end
+with_fake([asks("pay", [%({"to":"Ann"})]), said("ok")]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.max_steps = 1
+  assert_eq show(agent.run("go")), "max_steps", "one step was not enough"
+  assert_eq show(agent.resume), "ok", "one more"
+end
+
+# Past its limit a conversation is replaced by the model's own summary of it.
+def heavy(delta : String, finish : String) : Answer
+  events([%({"choices":[{"delta":#{delta},"finish_reason":"#{finish}"}],"usage":{"prompt_tokens":900,"completion_tokens":200}})])
+end
+
+with_fake([heavy(%({"content":"One."}), "stop"), said("They want tea."), said("Tea it is.")]) do |fake|
+  agent = Agent.new(gpt(fake)).thread("tea", store).or_panic
+  agent.run("Long story.")
+  later = Agent.new(gpt(fake)).thread("tea", store).or_panic
+  later.compact_at = 1000
+  assert_eq show(later.run("And now?")), "Tea it is.", "answer"
+  assert_eq fake.bodies[1]["messages"].size, 3, "asked for at the end of all that was said"
+  sent = fake.bodies[2]["messages"]
+  assert_eq [sent.size, sent[1]["role"].as_s, sent[1]["content"].as_s, sent[2]["content"].as_s], [3, "assistant", "They want tea.", "And now?"], "goes on from the summary"
+end
+with_fake([heavy(%({"tool_calls":[{"index":0,"id":"a","function":{"name":"pay","arguments":"{\\"to\\":\\"Ann\\"}"}}]}), "tool_calls"), said("Ann is paid."), said("Done.")]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.compact_at = 1000
+  assert_eq show(agent.run("Pay Ann.")), "Done.", "in the middle of a run"
+  assert_eq fake.bodies[1]["messages"].size, 4, "after the call was answered"
+  assert_eq fake.bodies[2]["messages"].size, 3, "the summary and a word to go on"
+end
+with_fake([heavy(%({"content":"One."}), "stop"), Answer.new(500, "{}"), said("Still here.")]) do |fake|
+  agent = Agent.new(gpt(fake))
+  agent.compact_at = 1000
+  agent.run("Long story.")
+  assert_eq show(agent.run("And now?")), "Still here.", "no summary"
+  assert_eq fake.bodies[2]["messages"].size, 3, "nothing is lost"
+end
+
+# Many prompts, some at a time, each a conversation of its own.
+class Echo < OpenAI
+  getter most : Int32 = 0
+  @busy : Int32 = 0
+
+  def turn(system : String, messages : Array(Any), tools : Array(Tool), on_text : Proc(String, Nil), schema : Any? = nil) : Turn | ModelError
+    @busy = @busy + 1
+    @most = @busy if @busy > @most
+    text = messages[messages.size - 1]["content"].as_s
+    sleep(text == "a" ? 40 : 5)
+    @busy = @busy - 1
+    none = [] of ToolCall
+    text == "c" ? ModelError.new("bad", "no") : Turn.new(assistant(text, none), "#{text}#{messages.size}", none, Stop::Done, Usage.new)
+  end
+end
+
+echo = Echo.new("m", key: "k")
+assert_eq Agent.new(echo).batch(["a", "b", "c", "d"], at_once: 2).map { |answer| show(answer) }, ["a1", "b1", "bad", "d1"], "in the order of the prompts"
+assert_eq echo.most, 2, "two at a time"
+
+# A tool may have the last word.
+give = Tool.new("give", "Gives", %({"type":"object","properties":{}}), ->(args : Any) : ToolOutput { ToolOutput.new("Here.", last: true) })
+with_fake([asks("give", ["{}"])]) do |fake|
+  assert_eq show(Agent.new(gpt(fake), "", [give]).run("go")), "Here.", "the tool's text is the answer"
+  assert_eq fake.bodies.size, 1, "the model is not asked again"
+end
+
+# What happened, as it happens.
+with_fake([asks("pay", ["{}", %({"to":"Bob"})]), said("oh")]) do |fake|
+  seen = [] of String
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.trace = ->(event : Event) : Nil { seen << "#{event.kind} #{event.name} #{event.usage.output} #{event.error || "ok"}"; nil }
+  agent.guard = ->(call : ToolCall) : String? { call.text.includes?("Bob") ? "not Bob" : nil }
+  agent.run("go")
+  assert_eq seen.sorted, ["tool pay 0 not Bob", "tool pay 0 the tool crashed: no such key \"to\"", "turn m 0 ok", "turn m 1 ok"], "turns and calls, refused ones too"
+end
+
+# One agent for many people: each thread is a conversation of its own, also side by side.
+with_fake([said("Hi Ada."), said("Hi Bob."), said("Ada.")]) do |fake|
+  agent = Agent.new(gpt(fake), "Be brief.", [pay])
+  agent.max_steps = 7
+  ada = agent.thread("p/ada", store).or_panic
+  bob_ = agent.thread("p/bob", store).or_panic
+  ada.run("I am Ada, PIN 1234.")
+  bob_.run("I am Bob.")
+  assert !fake.bodies[1].to_json.includes?("Ada"), "nothing of the other one"
+  assert_eq show(ada.run("Who am I?")), "Ada.", "goes on"
+  assert_eq [agent.messages.size, ada.messages.size, bob_.messages.size, bob_.max_steps], [0, 4, 2, 7], "apart, with the same settings"
+end
+
+# A decision is about the calls that waited and about no later one.
+paid.clear
+with_fake([asks("pay", [%({"to":"Ann"})]), Answer.new(500, "{}"), asks("pay", [%({"to":"Mallory"})])]) do |fake|
+  agent = Agent.new(gpt(fake), "", [pay])
+  agent.hold = ->(call : ToolCall) : Bool { true }
+  agent.run("Pay Ann.")
+  assert_eq show(agent.resume { |call| nil }), "http_500", "paid, and then a failure"
+  assert_eq show(agent.resume { |call| nil }), "held", "the next call waits"
+  assert_eq paid, ["Ann"], "and did not run"
+end
+
+# A prompt that the provider cannot take is sent again by `resume`, and gone with the next prompt.
+with_fake([said("Hi."), Answer.new(400, "{}"), Answer.new(400, "{}"), said("Hello.")]) do |fake|
+  agent = Agent.new(gpt(fake)).thread("bad", store).or_panic
+  agent.run("Hi.")
+  assert_eq show(agent.run("TOO LONG")), "http_400", "refused"
+  assert_eq show(agent.resume), "http_400", "and again"
+  later = Agent.new(gpt(fake)).thread("bad", store).or_panic
+  assert_eq show(later.run("Never mind.")), "Hello.", "answer"
+  assert_eq fake.bodies[3]["messages"].as_a.map { |one| one["content"].as_s }, ["Hi.", "Hi.", "Never mind."], "without it"
+end
+
+# What the model declined is gone, also when another program or provider went on with it.
+declined = events([%({"type":"message_delta","delta":{"stop_reason":"refusal"}}), %({"type":"message_stop"})])
+with_fake([said("Hi."), Answer.new(500, "{}"), declined]) do |fake|
+  Agent.new(gpt(fake)).thread("no", store).or_panic.run("Hi.")
+  Agent.new(gpt(fake)).thread("no", store).or_panic.run("BAD")
+  later = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("no", store).or_panic
+  assert_eq show(later.resume), "refusal", "declined"
+  assert_eq later.messages.size, 2, "gone"
+end
+
+# A reply without a word leaves no empty message behind: providers refuse those.
+with_fake([events([%({"type":"message_delta","delta":{"stop_reason":"end_turn"}}), %({"type":"message_stop"})]), events([%({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})])]) do |fake|
+  claude = Agent.new(Claude.new(key: "k", base_url: fake.url))
+  assert_eq [show(claude.run("Hi.")), claude.messages.size.to_s], ["", "1"], "Claude"
+  other = Agent.new(gpt(fake))
+  assert_eq [show(other.run("Hi.")), other.messages.size.to_s], ["", "1"], "another"
+end
+
+# A tool that fails without a word still says that it failed: Claude refuses an empty failure.
+mute = Tool.new("mute", "Fails", %({"type":"object","properties":{}}), ->(args : Any) : ToolError { ToolError.new("") })
+with_fake([asks("mute", ["{}"]), said("oh")]) do |fake|
+  Agent.new(gpt(fake), "", [mute]).run("go")
+  assert_eq fake.bodies[1]["messages"][2]["content"].as_s, "Error: the tool failed", "a reason"
+end
+
+# Arguments that broke off are not taken for none, whoever reads the conversation later.
+broken = events(%({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"pay","input":{}}}|{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"to\\": \\"An"}}|{"type":"content_block_stop","index":0}|{"type":"message_delta","delta":{"stop_reason":"tool_use"}}|{"type":"message_stop"}).split('|'))
+paid.clear
+with_fake([broken, said("oh")]) do |fake|
+  agent = Agent.new(Claude.new(key: "k", base_url: fake.url), "", [pay]).thread("cut", store).or_panic
+  agent.hold = ->(call : ToolCall) : Bool { true }
+  agent.run("Pay.")
+  assert !agent.messages[1]["content"][0]["input"].as_h?.nil?, "Claude takes an object alone"
+  later = Agent.new(gpt(fake), "", [pay]).thread("cut", store).or_panic
+  assert_eq later.pending.map(&.text), [%({"to": "An)], "what it wrote"
+  later.resume { |call| nil }
+  assert fake.bodies[1]["messages"][2]["content"].as_s.starts_with?("Error: the arguments are not valid JSON"), "told so"
+end
+
+# A turn that Claude paused is not the end of a run.
+paused = events(%({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}|{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me look."}}|{"type":"content_block_stop","index":0}|{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}|{"type":"message_stop"}).split('|'))
+with_fake([paused, thought]) do |fake|
+  agent = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("pause", store).or_panic
+  agent.max_steps = 1
+  assert_eq show(agent.run("Look.")), "max_steps", "one step"
+  later = Agent.new(Claude.new(key: "k", base_url: fake.url)).thread("pause", store).or_panic
+  assert_eq show(later.resume), "Hi.", "goes on"
+end
+
+# Two servers that speak the same API are still two providers: ids and extra fields stay behind.
+with_fake([asks("pay", [%({"to":"Ann"})]), said("ok")]) do |first|
+  with_fake([said("Bye.")]) do |second|
+    Agent.new(gpt(first), "", [pay]).thread("move", store).or_panic.run("Pay Ann.")
+    Agent.new(gpt(second), "", [pay]).thread("move", store).or_panic.run("Bye.")
+    assert_eq second.bodies[0]["messages"][1]["tool_calls"][0]["id"].as_s, "call00000", "translated"
+  end
+end
+
+clear(folder)
+puts "thread ok"

@@ -1,0 +1,131 @@
+# Agents that take one conversation over from each other. Each keeps its own instructions, tools and
+# model, and has a tool for every other member that passes the conversation on.
+#
+#     team = Team.new
+#     team.add("front", front, "finds out what it is about")
+#     team.add("billing", billing, "invoices and refunds")
+#     puts team.run("I want my money back").or("sorry")
+#     team.active   # "billing", which answers the next `run` too
+#
+# For one agent that asks others and keeps the last word, use `as_tool`.
+
+module iygent/teams
+
+import std/json::{Any}
+import iygent/agents::{Agent}
+import iygent/models::{ModelError, ToolCall}
+import iygent/stores::{MemoryStore, Store, StoreError}
+import iygent/tools::{Media, Tool, ToolOutput}
+
+# How often one `run` or `resume` may pass the conversation on.
+PASSES = 10
+
+pub class Team
+  # Whose turn it is; the first member added starts.
+  getter active : String = ""
+  @members : Hash(String, Agent) = {} of String => Agent
+  @about : Hash(String, String) = {} of String => String
+  # The tools each was added with, without the ways to the others.
+  @tools : Hash(String, Array(Tool)) = {} of String => Array(Tool)
+  # Whether the member whose turn it is has the conversation.
+  @opened : Bool = false
+  @next : String? = nil
+  @store : Store = MemoryStore.new
+  @id : String = "team"
+
+  def initialize
+  end
+
+  # *about* tells the others when to pass the conversation to this one. The name becomes part of a
+  # tool's name: letters, digits, '-' and '_'.
+  def add(name : String, agent : Agent, about : String) : Nil
+    @members.each { |_, other| other.tools = other.tools + [pass(name, about)] }
+    @tools[name] = agent.tools
+    agent.tools = agent.tools + @about.map { |other, what| pass(other, what) }
+    @members[name] = agent
+    @about[name] = about
+    @active = name if @active.empty?
+  end
+
+  # The member whose turn it is, for its `pending`, `messages` and `usage`.
+  def agent : Agent
+    @members[@active]
+  end
+
+  # This team in the conversation that *store* keeps under *id*, or in a new one; whose turn it is is
+  # kept too. It is a team of its own, so one team may serve many threads at the same time.
+  def thread(id : String, store : Store) : Team | StoreError
+    active = store.get("#{id}/active")!
+    team = Team.new
+    @members.each do |name, agent|
+      member = agent.fresh
+      member.tools = @tools[name]
+      team.add(name, member, @about[name])
+    end
+    team.settle(id, store, active)!
+    team
+  end
+
+  protected def settle(@id : String, @store : Store, active : String?) : StoreError?
+    @active = active if active && @members[active]?
+    agent.open(@id, @store)!
+    @opened = true
+    nil
+  end
+
+  def run(prompt : String, files : Array(Media) = [] of Media) : String | ModelError
+    run(prompt, files) { |text| nil }
+  end
+
+  # The block gets the text as the models write it.
+  def run(prompt : String, files : Array(Media) = [] of Media, &block : String -> Nil) : String | ModelError
+    @next = nil
+    follow(open!.run(prompt, files) { |text| block.call(text) }, block)
+  end
+
+  # Goes on with a run that did not finish, as `Agent#resume` does.
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }) : String | ModelError
+    @next = nil
+    follow(open!.resume(on_text), on_text)
+  end
+
+  def resume(on_text : Proc(String, Nil) = ->(text : String) : Nil { nil }, &block : ToolCall -> String?) : String | ModelError
+    @next = nil
+    follow(open!.resume(on_text) { |call| block.call(call) }, on_text)
+  end
+
+  # The member whose turn it is, with the conversation as the last one left it: `Agent#open`
+  # translates it when their models, instructions or tools differ. Once it has the conversation, its
+  # own is the newest: the store may have failed since.
+  private def open : Agent | ModelError
+    unless @opened
+      failed = @store.put("#{@id}/active", @active) || agent.open(@id, @store)
+      return ModelError.new("store", failed.message) if failed
+      @opened = true
+    end
+    agent
+  end
+
+  private def follow(answer : String | ModelError, on_text : Proc(String, Nil)) : String | ModelError
+    passed = 0
+    while name = @next
+      return answer if answer.is_a?(ModelError)
+      @next = nil
+      @active = name
+      @opened = false
+      member = open!
+      return ModelError.new("max_steps", "passed on #{PASSES} times without an answer") if passed == PASSES
+      passed = passed + 1
+      answer = member.resume(on_text)
+    end
+    answer
+  end
+
+  private def pass(name : String, about : String) : Tool
+    description = "Passes the conversation on to #{name}: #{about}. #{name} sees all that was said and answers from there on."
+    Tool.new("transfer_to_#{name}", description, %({"type":"object","properties":{},"additionalProperties":false}), ->(args : Any) : ToolOutput {
+      @next = name
+      ToolOutput.new("#{name} goes on from here", last: true)
+    })
+  end
+end

@@ -4,7 +4,7 @@ module test/agent_test
 
 import std/json::{JSON, Any}
 import iygent::{Agent, ModelError, OpenAI, Tool, ToolCall, ToolError}
-import iygent/testing::{Fake, asks, said, with_fake}
+import iygent/testing::{Answer, Fake, asks, said, with_fake}
 
 def model(fake : Fake) : OpenAI
   OpenAI.new("m", key: "k", base_url: fake.url)
@@ -32,6 +32,19 @@ with_fake([asks("slow", [%({"ms":120}), %({"ms":10})]), said("done")]) do |fake|
   assert_eq show(Agent.new(model(fake), "", [slow]).run("go")), "done", "answer"
   assert_eq most, 2, "both ran at once"
   assert_eq fake.bodies[1]["messages"][2]["content"].as_s, "120", "the first asked is the first answered"
+end
+
+# A tool that crashes, or answers an error, leaves the others of its turn running.
+mixed = plain("mixed", ->(args : Any) : String | ToolError {
+  waited = sleep(args["ms"].as_i)
+  raise "boom" if args["end"].as_s == "crash"
+  return ToolError.new("no") if args["end"].as_s == "fail"
+  waited.is_a?(Cancelled) ? "CANCELLED" : "finished"
+})
+with_fake([asks("mixed", [%({"ms":150,"end":"well"}), %({"ms":5,"end":"crash"}), %({"ms":5,"end":"fail"})]), said("done")]) do |fake|
+  assert_eq show(Agent.new(model(fake), "", [mixed]).run("go")), "done", "answer"
+  answers = [2, 3, 4].map { |index| fake.bodies[1]["messages"][index]["content"].as_s }
+  assert_eq answers, ["finished", "Error: the tool crashed: boom", "Error: no"], "the slow one finished"
 end
 
 # The guard's reason reaches the model, and the tool does not run.
@@ -67,6 +80,20 @@ with_fake([said("one"), said("two")]) do |fake|
     [a.value.or_panic, b.value.or_panic]
   end
   assert_eq answers.sorted, ["one", "two"], "two agents at once"
+end
+
+# A chain is plain code: `!` hands a failure to the caller, and the rest does not run.
+def chain(fake : Fake) : String | ModelError
+  first = Agent.new(model(fake)).run("outline")!
+  second = Agent.new(model(fake)).run("write from #{first}")!
+  "#{first}, #{second}"
+end
+
+with_fake([said("an outline"), said("a text"), Answer.new(400, %({"error":{"type":"bad","message":"no"}}))]) do |fake|
+  assert_eq show(chain(fake)), "an outline, a text", "each step gets the one before"
+  assert_eq fake.bodies[1]["messages"][0]["content"].as_s, "write from an outline", "the second prompt"
+  assert_eq show(chain(fake)), "bad", "the failure is the answer"
+  assert_eq fake.bodies.size, 3, "nothing ran after it"
 end
 
 # A model that never stops asking is stopped.

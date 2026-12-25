@@ -136,6 +136,38 @@ with_fake([events([start] + text(0, ["a"]) + ending("pause_turn")), said("b")]) 
   assert_eq kind(Agent.new(claude(fake)).run("hi")), "answered: b", "a paused turn goes on"
 end
 
+# A summary the server made of the conversation goes back with it, or everything before is lost.
+summary = [
+  %({"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}),
+  %({"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"They want tea."}}),
+  %({"type":"content_block_stop","index":0}),
+]
+with_fake([events([start] + summary + text(1, ["Tea."]) + ending("end_turn")), said("ok")]) do |fake|
+  agent = Agent.new(claude(fake))
+  assert_eq kind(agent.run("hi")), "answered: Tea.", "the text alone is the answer"
+  agent.run("go on")
+  assert_eq fake.bodies[1]["messages"][1]["content"].to_json, %([{"type":"compaction","content":"They want tea."},{"type":"text","text":"Tea."}]), "both go back"
+end
+
+# A turn the server passed on to another model: what the first one thought and asked for stays out.
+def whole(index : Int32, block : String) : Array(String)
+  [%({"type":"content_block_start","index":#{index},"content_block":#{block}}), %({"type":"content_block_stop","index":#{index}})]
+end
+
+searched = %({"type":"server_tool_use","id":"s1","name":"web_search","input":{}})
+found = %({"type":"web_search_tool_result","tool_use_id":"s1","content":[]})
+switch = %({"type":"fallback","from":{"model":"a"},"to":{"model":"b"}})
+passed_on = [start] + thinking + text(1, ["Let me "]) + whole(2, searched) + whole(3, found) + whole(4, %({"type":"server_tool_use","id":"s2","name":"web_search","input":{}})) +
+            call(5, "lost", [%({"city":"Ankara"})]) + whole(6, switch) + thinking.map { |event| event.gsub(%("index":0), %("index":7)) } + call(8, "kept", [%({"city":"Izmir"})]) + ending("tool_use")
+with_fake([events(passed_on), said("Sunny.")]) do |fake|
+  agent = Agent.new(claude(fake), "", [Weather.tool("weather", "Forecast")])
+  assert_eq kind(agent.run("Weather?")), "answered: Sunny.", "goes on"
+  sent = fake.bodies[1]["messages"]
+  types = sent[1]["content"].as_a.map { |block| block["type"].as_s }
+  assert_eq types, ["text", "server_tool_use", "web_search_tool_result", "fallback", "thinking", "tool_use"], "blocks that go back"
+  assert_eq sent[2]["content"].as_a.map { |block| block["tool_use_id"].as_s }, ["kept"], "one call to answer"
+end
+
 # Without a key nothing is sent.
 assert_eq kind(Agent.new(Claude.new(key: "", base_url: "http://127.0.0.1:1")).run("hi")), "no_key", "no key" if Program.env("ANTHROPIC_API_KEY").nil? && Program.env("ANTHROPIC_AUTH_TOKEN").nil?
 puts "claude ok"
