@@ -224,7 +224,7 @@ pub class McpServer
   end
 
   private def client : Any
-    Any.new({"name" => Any.new("iygent"), "version" => Any.new("0.1.0")})
+    Any.new({"name" => Any.new("iygent"), "version" => Any.new("0.2.0")})
   end
 
   private def headers(method : String, name : String) : Hash(String, String)

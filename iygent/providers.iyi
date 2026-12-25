@@ -29,7 +29,7 @@ pub struct Provider
     # Mistral refuses a field it does not know, and counts the tokens of a stream unasked.
     new("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", %({"stream_options":null})),
     new("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", schemas: false),
-    new("xai", "https://api.grok.com/v1", "XAI_API_KEY"),
+    new("xai", "https://api.x.ai/v1", "XAI_API_KEY"),
     new("ollama", "http://localhost:11434/v1", "OLLAMA_API_KEY"),
     # Embeddings alone; Anthropic has none and points to it.
     new("voyage", "https://api.voyageai.com/v1", "VOYAGE_API_KEY"),
